@@ -13,8 +13,12 @@ POLICY_DEST="/usr/share/polkit-1/actions/org.voxelnorth.saphire.policy"
 
 echo "==> Stopping any old instances"
 "$BIN_DIR/saphire" quit 2>/dev/null || true
+# New daemon bus name
+busctl --user call org.voxelnorth.Saphire.Daemon /org/voxelnorth/Saphire org.voxelnorth.Saphire1 Quit 2>/dev/null || true
+# Legacy bus name (pre-fix: conflicted with GtkApplication id)
 busctl --user call org.voxelnorth.Saphire /org/voxelnorth/Saphire org.voxelnorth.Saphire1 Quit 2>/dev/null || true
-sleep 0.2
+pkill -x saphire 2>/dev/null || true
+sleep 0.3
 
 echo "==> Building release binary"
 cargo build --release --manifest-path "$ROOT/Cargo.toml"

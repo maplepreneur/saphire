@@ -10,7 +10,7 @@ Built on **Zorin OS** and tested on **Arch Linux** as well. This might be the so
 
 | State | Icon | Meaning |
 |-------|------|---------|
-| **On** | Bright sapphire | Relay streaming to `Opal C1 (Virtual)` |
+| **On** | Bright sapphire | Relay streaming to `Saphire` |
 | **Off** | Dim gem | Relay stopped — saves CPU and power |
 
 ## The problem
@@ -26,7 +26,7 @@ The Opal C1 is unreliable on Linux if apps open and close it directly. Common sy
 Saphire installs a **virtual camera** relay:
 
 1. A persistent GStreamer pipeline keeps the physical Opal C1 open  
-2. Apps use **Opal C1 (Virtual)** (`/dev/video10`) instead of the raw device  
+2. Apps use **Saphire** (`/dev/video10`) instead of the raw device  
 3. You can **turn the relay on/off**, change resolution, and change frame rate from a tray app  
 
 That way the physical camera isn’t bounced every time Meet, Zoom, or OBS touches it — and you can shut the relay off when you’re done to save power.
@@ -73,7 +73,7 @@ saphire uninstall-fix
 
 1. Install the fix from Saphire (**Install fix**) or `saphire install-fix`  
 2. Leave the **relay on** while you need the camera  
-3. In Zoom, Meet, OBS, etc., choose **Opal C1 (Virtual)** — not the raw Opal device  
+3. In Zoom, Meet, OBS, etc., choose **Saphire** — not the raw Opal device  
 4. When you’re done, **turn the relay off** to free CPU and power  
 
 The camera LED stays on while the relay is running (by design).

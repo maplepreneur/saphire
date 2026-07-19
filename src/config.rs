@@ -18,7 +18,8 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            last_resolution: "4K".into(),
+            // 1080p is the reliable default for Meet/Zoom; 4K is optional.
+            last_resolution: "1080p".into(),
             last_fps: 30,
         }
     }

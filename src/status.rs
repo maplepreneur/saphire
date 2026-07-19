@@ -34,8 +34,8 @@ impl Default for FixStatus {
             active: false,
             camera_present: false,
             virtual_present: false,
-            width: 3840,
-            height: 2160,
+            width: 1920,
+            height: 1080,
             fps: 30,
             virtual_device: VIRTUAL_DEV.into(),
         }
@@ -96,7 +96,10 @@ impl FixStatus {
 pub fn probe() -> FixStatus {
     match helper::run_status_local() {
         Ok(s) => s,
-        Err(_) => probe_local(),
+        Err(e) => {
+            eprintln!("saphire: helper status failed ({e:#}); using local probe");
+            probe_local()
+        }
     }
 }
 
@@ -119,15 +122,20 @@ pub fn probe_local() -> FixStatus {
 fn systemctl_active(unit: &str) -> bool {
     Command::new("systemctl")
         .args(["is-active", "--quiet", unit])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .status()
         .map(|st| st.success())
         .unwrap_or(false)
 }
 
 fn lsusb_has(id: &str) -> bool {
+    // Silence device listing on stdout (only exit status matters).
     Command::new("lsusb")
         .arg("-d")
         .arg(id)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .status()
         .map(|st| st.success())
         .unwrap_or(false)
@@ -135,8 +143,8 @@ fn lsusb_has(id: &str) -> bool {
 
 fn read_relay_conf() -> Option<(u32, u32, u32)> {
     let text = std::fs::read_to_string(RELAY_CONF).ok()?;
-    let mut w = 3840u32;
-    let mut h = 2160u32;
+    let mut w = 1920u32;
+    let mut h = 1080u32;
     let mut fps = 30u32;
     for line in text.lines() {
         let line = line.trim();

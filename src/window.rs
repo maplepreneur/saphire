@@ -2,9 +2,12 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::thread;
 
 use anyhow::Result;
+use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::{Align, Box as GtkBox, Button, DropDown, Label, Orientation};
 use libadwaita::prelude::*;
@@ -24,6 +27,8 @@ struct UiState {
     feedback: Label,
     res_drop: DropDown,
     fps_drop: DropDown,
+    /// Guards against double-clicks while a long pkexec op is in flight.
+    busy: Arc<AtomicBool>,
 }
 
 pub fn run() -> Result<()> {
@@ -34,13 +39,20 @@ pub fn run() -> Result<()> {
     let rt_for_activate = Arc::clone(&rt);
 
     app.connect_activate(move |app| {
+        // Prefer raising an existing window (second launch / tray "Open Saphire…")
+        if let Some(win) = app.active_window() {
+            win.present();
+            return;
+        }
         if let Err(e) = build_window(app, Arc::clone(&rt_for_activate)) {
             eprintln!("saphire: UI failed: {e:#}");
             app.quit();
         }
     });
 
-    let code = app.run();
+    // Do **not** pass process argv into GtkApplication — `saphire preferences`
+    // would be treated as a file open request ("This application can not open files").
+    let code = app.run_with_args::<String>(&[]);
     if code != gtk4::glib::ExitCode::SUCCESS {
         anyhow::bail!("window exited with {code:?}");
     }
@@ -55,7 +67,7 @@ fn res_index(label: &str) -> u32 {
     RESOLUTIONS
         .iter()
         .position(|r| *r == label)
-        .unwrap_or(0) as u32
+        .unwrap_or(2) as u32 // default 1080p
 }
 
 fn fps_index(fps: u32) -> u32 {
@@ -63,6 +75,75 @@ fn fps_index(fps: u32) -> u32 {
         .iter()
         .position(|f| *f == fps)
         .unwrap_or(0) as u32
+}
+
+/// Run a D-Bus client op off the GTK thread, then apply the result on the main loop.
+/// Blocking `rt.block_on` on the GTK thread freezes/crashes the window during pkexec.
+///
+/// GTK widgets are not `Send`, so we deliver results through an `mpsc` channel and
+/// poll it with a main-thread timeout source.
+fn run_ipc<F>(state: &Rc<RefCell<UiState>>, busy_msg: &str, work: F)
+where
+    F: FnOnce(&Runtime) -> Result<FixStatus, String> + Send + 'static,
+{
+    let rt = {
+        let st = state.borrow();
+        if st.busy.swap(true, Ordering::SeqCst) {
+            st.feedback
+                .set_text("Please wait — an operation is already running…");
+            return;
+        }
+        st.feedback.set_text(busy_msg);
+        Arc::clone(&st.rt)
+    };
+
+    let (tx, rx) = std::sync::mpsc::channel::<Result<FixStatus, String>>();
+
+    thread::spawn(move || {
+        let result = work(&rt);
+        let _ = tx.send(result);
+    });
+
+    let state = Rc::clone(state);
+    glib::timeout_add_local(std::time::Duration::from_millis(100), move || {
+        match rx.try_recv() {
+            Ok(result) => {
+                let st = state.borrow();
+                st.busy.store(false, Ordering::SeqCst);
+                match result {
+                    Ok(s) => {
+                        st.status_label.set_text(&status_block(&s));
+                        st.mode_label.set_text(&s.mode_summary());
+                        st.res_drop.set_selected(res_index(
+                            resolution_label(s.width, s.height).as_str(),
+                        ));
+                        st.fps_drop.set_selected(fps_index(s.fps));
+                        let note = if s.active {
+                            if s.camera_present {
+                                "Relay started. In Meet pick “Saphire”."
+                            } else {
+                                "Relay service is up but Opal USB was not seen."
+                            }
+                        } else {
+                            "Done."
+                        };
+                        st.feedback.set_text(note);
+                    }
+                    Err(e) => {
+                        st.feedback.set_text(&format!("Error: {e}"));
+                    }
+                }
+                glib::ControlFlow::Break
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                let st = state.borrow();
+                st.busy.store(false, Ordering::SeqCst);
+                st.feedback.set_text("Error: background task ended unexpectedly");
+                glib::ControlFlow::Break
+            }
+        }
+    });
 }
 
 fn build_window(app: &Application, rt: Arc<Runtime>) -> Result<()> {
@@ -94,7 +175,7 @@ fn build_window(app: &Application, rt: Arc<Runtime>) -> Result<()> {
     let status_group = PreferencesGroup::new();
     status_group.set_title("Status");
     status_group.set_description(Some(
-        "Opal C1 virtual camera relay. Apps should use “Opal C1 (Virtual)”.",
+        "Opal C1 virtual camera relay. Apps should use “Saphire”.",
     ));
 
     let status_label = Label::new(Some(&status_block(&initial)));
@@ -137,7 +218,7 @@ fn build_window(app: &Application, rt: Arc<Runtime>) -> Result<()> {
     let stream_group = PreferencesGroup::new();
     stream_group.set_title("Stream");
     stream_group.set_description(Some(
-        "Lower resolution cools the CPU. Sensor is 30 fps; 15/10 drop frames after capture.",
+        "1080p@30 is recommended for Meet/Zoom. 4K is heavy and some browsers ignore it.",
     ));
 
     let res_drop = DropDown::from_strings(RESOLUTIONS);
@@ -199,9 +280,10 @@ fn build_window(app: &Application, rt: Arc<Runtime>) -> Result<()> {
     let help_group = PreferencesGroup::new();
     help_group.set_title("Tips");
     let help = Label::new(Some(
-        "• In Zoom/Meet/OBS pick “Opal C1 (Virtual)”, not the raw Opal device.\n\
-         • 4K@30 keeps the CPU hot; try 1080p@30 for calls.\n\
-         • If install fails on Secure Boot, sign v4l2loopback (MOK) then retry.\n\
+        "• In Zoom/Meet/OBS pick “Saphire”, not the raw Opal device.\n\
+         • After Start, wait ~3s for the camera LED; then open Meet’s camera list.\n\
+         • Prefer 1080p@30 for calls. 4K@30 keeps the CPU hot and confuses some browsers.\n\
+         • If the virtual cam is missing from Meet, click Start again or re-open the tab.\n\
          • Camera LED stays on while the relay is running.",
     ));
     help.set_wrap(true);
@@ -235,139 +317,99 @@ fn build_window(app: &Application, rt: Arc<Runtime>) -> Result<()> {
         feedback: feedback.clone(),
         res_drop: res_drop.clone(),
         fps_drop: fps_drop.clone(),
+        busy: Arc::new(AtomicBool::new(false)),
     }));
 
-    let apply_status = {
-        let state = Rc::clone(&state);
-        move |s: &FixStatus| {
-            let st = state.borrow();
-            st.status_label.set_text(&status_block(s));
-            st.mode_label.set_text(&s.mode_summary());
-            st.res_drop
-                .set_selected(res_index(resolution_label(s.width, s.height).as_str()));
-            st.fps_drop.set_selected(fps_index(s.fps));
-        }
-    };
-
     {
         let state = Rc::clone(&state);
-        let apply_status = apply_status.clone();
         start_btn.connect_clicked(move |_| {
-            let st = state.borrow();
-            st.feedback.set_text("Starting relay…");
-            match st.rt.block_on(async {
-                let c = Client::connect().await?;
-                c.start().await
-            }) {
-                Ok(s) => {
-                    apply_status(&s);
-                    st.feedback.set_text("Relay started.");
-                }
-                Err(e) => st.feedback.set_text(&format!("Error: {e}")),
-            }
+            run_ipc(&state, "Starting relay (admin prompt if needed)…", |rt| {
+                rt.block_on(async {
+                    let c = Client::connect().await.map_err(|e| e.to_string())?;
+                    c.start().await.map_err(|e| e.to_string())
+                })
+            });
         });
     }
     {
         let state = Rc::clone(&state);
-        let apply_status = apply_status.clone();
         stop_btn.connect_clicked(move |_| {
-            let st = state.borrow();
-            st.feedback.set_text("Stopping relay…");
-            match st.rt.block_on(async {
-                let c = Client::connect().await?;
-                c.stop().await
-            }) {
-                Ok(s) => {
-                    apply_status(&s);
-                    st.feedback.set_text("Relay stopped.");
-                }
-                Err(e) => st.feedback.set_text(&format!("Error: {e}")),
-            }
+            run_ipc(&state, "Stopping relay…", |rt| {
+                rt.block_on(async {
+                    let c = Client::connect().await.map_err(|e| e.to_string())?;
+                    c.stop().await.map_err(|e| e.to_string())
+                })
+            });
         });
     }
     {
         let state = Rc::clone(&state);
-        let apply_status = apply_status.clone();
         refresh_btn.connect_clicked(move |_| {
-            let st = state.borrow();
-            match st.rt.block_on(async {
-                let c = Client::connect().await?;
-                c.get_status().await
-            }) {
-                Ok(s) => {
-                    apply_status(&s);
-                    st.feedback.set_text("Status refreshed.");
-                }
-                Err(e) => st.feedback.set_text(&format!("Error: {e}")),
-            }
+            run_ipc(&state, "Refreshing…", |rt| {
+                rt.block_on(async {
+                    let c = Client::connect().await.map_err(|e| e.to_string())?;
+                    c.get_status().await.map_err(|e| e.to_string())
+                })
+            });
         });
     }
     {
         let state = Rc::clone(&state);
-        let apply_status = apply_status.clone();
         apply_btn.connect_clicked(move |_| {
-            let st = state.borrow();
-            let res_i = st.res_drop.selected() as usize;
-            let fps_i = st.fps_drop.selected() as usize;
-            let label = RESOLUTIONS.get(res_i).copied().unwrap_or("1080p");
-            let fps = FPS_OPTIONS.get(fps_i).copied().unwrap_or(30);
-            let Some((w, h)) = resolution_dims(label) else {
-                st.feedback.set_text("Unknown resolution");
-                return;
+            let (label, fps, w, h) = {
+                let st = state.borrow();
+                let res_i = st.res_drop.selected() as usize;
+                let fps_i = st.fps_drop.selected() as usize;
+                let label = RESOLUTIONS.get(res_i).copied().unwrap_or("1080p");
+                let fps = FPS_OPTIONS.get(fps_i).copied().unwrap_or(30);
+                let Some((w, h)) = resolution_dims(label) else {
+                    st.feedback.set_text("Unknown resolution");
+                    return;
+                };
+                (label.to_string(), fps, w, h)
             };
-            st.feedback
-                .set_text(&format!("Applying {label} @ {fps} fps…"));
-            match st.rt.block_on(async {
-                let c = Client::connect().await?;
-                c.set_mode(w, h, fps).await
-            }) {
-                Ok(s) => {
-                    apply_status(&s);
-                    let mut cfg = Config::load().unwrap_or_default();
-                    cfg.last_resolution = label.into();
-                    cfg.last_fps = fps;
-                    let _ = cfg.save();
-                    st.feedback
-                        .set_text(&format!("Stream set to {label} @ {fps} fps."));
-                }
-                Err(e) => st.feedback.set_text(&format!("Error: {e}")),
-            }
+            let msg = format!("Applying {label} @ {fps} fps…");
+            run_ipc(&state, &msg, move |rt| {
+                let s = rt.block_on(async {
+                    let c = Client::connect().await.map_err(|e| e.to_string())?;
+                    c.set_mode(w, h, fps).await.map_err(|e| e.to_string())
+                })?;
+                let mut cfg = Config::load().unwrap_or_default();
+                cfg.last_resolution = label;
+                cfg.last_fps = fps;
+                let _ = cfg.save();
+                Ok(s)
+            });
         });
     }
     {
         let state = Rc::clone(&state);
-        let apply_status = apply_status.clone();
         install_btn.connect_clicked(move |_| {
-            let st = state.borrow();
-            st.feedback.set_text("Installing fix (admin prompt)…");
-            match st.rt.block_on(async {
-                let c = Client::connect().await?;
-                c.install().await
-            }) {
-                Ok(s) => {
-                    apply_status(&s);
-                    st.feedback.set_text("Fix installed.");
-                }
-                Err(e) => st.feedback.set_text(&format!("Error: {e}")),
-            }
+            run_ipc(
+                &state,
+                "Installing fix (admin prompt)…",
+                |rt| {
+                    rt.block_on(async {
+                        let c = Client::connect().await.map_err(|e| e.to_string())?;
+                        c.install().await.map_err(|e| e.to_string())
+                    })
+                },
+            );
         });
     }
     {
         let state = Rc::clone(&state);
-        let apply_status = apply_status.clone();
         uninstall_btn.connect_clicked(move |_| {
-            let st = state.borrow();
-            st.feedback.set_text("Uninstalling fix (admin prompt)…");
-            match st.rt.block_on(async {
-                let c = Client::connect().await?;
-                c.uninstall().await
-            }) {
-                Ok(s) => {
-                    apply_status(&s);
-                    st.feedback.set_text("Fix uninstalled.");
-                }
-                Err(e) => st.feedback.set_text(&format!("Error: {e}")),
-            }
+            run_ipc(
+                &state,
+                "Uninstalling fix (admin prompt)…",
+                |rt| {
+                    rt.block_on(async {
+                        let c = Client::connect().await.map_err(|e| e.to_string())?;
+                        c.uninstall().await.map_err(|e| e.to_string())
+                    })
+                },
+            );
         });
     }
 
