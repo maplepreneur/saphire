@@ -13,6 +13,21 @@ pub struct Config {
     /// live mode comes from /etc/saphire/relay.conf via the helper.
     pub last_resolution: String,
     pub last_fps: u32,
+
+    /// When true, hide Saphire from the GNOME app grid / dash (`NoDisplay=true`).
+    pub hide_dash_icon: bool,
+
+    /// When true, hide the system tray (StatusNotifier) gem icon.
+    pub hide_tray_icon: bool,
+
+    /// Install Super+Shift+S style global hotkeys via GNOME gsettings.
+    pub hotkeys_enabled: bool,
+
+    /// Toggle camera on/off. GNOME form (`<Super><Shift>s`) or `Super+Shift+S`.
+    pub hotkey_toggle: String,
+
+    /// Open settings. Default Super+Shift+Ctrl+S.
+    pub hotkey_settings: String,
 }
 
 impl Default for Config {
@@ -21,6 +36,11 @@ impl Default for Config {
             // 1080p is the reliable default for Meet/Zoom; 4K is optional.
             last_resolution: "1080p".into(),
             last_fps: 30,
+            hide_dash_icon: false,
+            hide_tray_icon: false,
+            hotkeys_enabled: true,
+            hotkey_toggle: "<Super><Shift>s".into(),
+            hotkey_settings: "<Super><Shift><Control>s".into(),
         }
     }
 }

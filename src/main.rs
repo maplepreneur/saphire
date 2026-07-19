@@ -5,6 +5,8 @@ mod config;
 mod helper;
 mod icons;
 mod ipc;
+mod notify;
+mod session;
 mod status;
 mod tray;
 mod window;
@@ -12,7 +14,7 @@ mod window;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
-use crate::config::{resolution_dims, FPS_OPTIONS, RESOLUTIONS};
+use crate::config::{resolution_dims, Config, FPS_OPTIONS, RESOLUTIONS};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -32,11 +34,22 @@ enum Commands {
     /// Open the control window (starts daemon if needed)
     Preferences,
     /// Start the camera relay
-    Start,
+    Start {
+        /// Show a GNOME notification (used by the global hotkey)
+        #[arg(long, default_value_t = false)]
+        notify: bool,
+    },
     /// Stop the camera relay
-    Stop,
+    Stop {
+        #[arg(long, default_value_t = false)]
+        notify: bool,
+    },
     /// Toggle relay on/off
-    Toggle,
+    Toggle {
+        /// Show start/stop notifications (used by Super+Shift+S)
+        #[arg(long, default_value_t = false)]
+        notify: bool,
+    },
     /// Set resolution and frame rate
     Set {
         /// Resolution: 4K, 1440p, 1080p, 720p
@@ -52,6 +65,8 @@ enum Commands {
     UninstallFix,
     /// Print status
     Status,
+    /// Apply dash-icon + hotkey settings from config (also done on daemon start)
+    ApplySession,
     /// Ask the running daemon to quit
     Quit,
 }
@@ -73,26 +88,80 @@ fn main() -> Result<()> {
 async fn async_main(cmd: Commands) -> Result<()> {
     match cmd {
         Commands::Daemon => app::run_daemon().await,
-        Commands::Start => {
+        Commands::Start { notify } => {
+            if notify {
+                notify::starting();
+            }
             app::ensure_daemon().await?;
             let client = ipc::Client::connect().await?;
-            let s = client.start().await?;
-            print_status(&s);
-            Ok(())
+            match client.start().await {
+                Ok(s) => {
+                    if notify {
+                        notify::started_ok();
+                    }
+                    print_status(&s);
+                    Ok(())
+                }
+                Err(e) => {
+                    if notify {
+                        notify::failed(&e.to_string());
+                    }
+                    Err(e)
+                }
+            }
         }
-        Commands::Stop => {
+        Commands::Stop { notify } => {
+            if notify {
+                notify::stopping();
+            }
             app::ensure_daemon().await?;
             let client = ipc::Client::connect().await?;
-            let s = client.stop().await?;
-            print_status(&s);
-            Ok(())
+            match client.stop().await {
+                Ok(s) => {
+                    if notify {
+                        notify::stopped_ok();
+                    }
+                    print_status(&s);
+                    Ok(())
+                }
+                Err(e) => {
+                    if notify {
+                        notify::failed(&e.to_string());
+                    }
+                    Err(e)
+                }
+            }
         }
-        Commands::Toggle => {
+        Commands::Toggle { notify } => {
             app::ensure_daemon().await?;
             let client = ipc::Client::connect().await?;
-            let s = client.toggle().await?;
-            print_status(&s);
-            Ok(())
+            let before = client.get_status().await?;
+            if notify {
+                if before.active {
+                    notify::stopping();
+                } else {
+                    notify::starting();
+                }
+            }
+            match client.toggle().await {
+                Ok(s) => {
+                    if notify {
+                        if s.active {
+                            notify::started_ok();
+                        } else {
+                            notify::stopped_ok();
+                        }
+                    }
+                    print_status(&s);
+                    Ok(())
+                }
+                Err(e) => {
+                    if notify {
+                        notify::failed(&e.to_string());
+                    }
+                    Err(e)
+                }
+            }
         }
         Commands::Set { res, fps } => {
             if !FPS_OPTIONS.contains(&fps) {
@@ -133,6 +202,21 @@ async fn async_main(cmd: Commands) -> Result<()> {
                     print_status(&s);
                 }
             }
+            Ok(())
+        }
+        Commands::ApplySession => {
+            let cfg = Config::load().unwrap_or_default();
+            session::apply(&cfg)?;
+            println!("session settings applied");
+            println!(
+                "  hide_dash_icon={}  hide_tray_icon={}  hotkeys_enabled={}",
+                cfg.hide_dash_icon, cfg.hide_tray_icon, cfg.hotkeys_enabled
+            );
+            println!(
+                "  toggle={}  settings={}",
+                session::from_gnome_accelerator(&cfg.hotkey_toggle),
+                session::from_gnome_accelerator(&cfg.hotkey_settings)
+            );
             Ok(())
         }
         Commands::Quit => {

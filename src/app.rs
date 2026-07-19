@@ -9,6 +9,7 @@ use ksni::TrayMethods;
 use tokio::sync::mpsc;
 use tokio::time::MissedTickBehavior;
 
+use crate::config::Config;
 use crate::helper;
 use crate::ipc::{self, Command};
 use crate::status::{self, FixStatus};
@@ -26,30 +27,50 @@ pub async fn run_daemon() -> Result<()> {
 
     let mut status = status::probe();
 
+    // Install GNOME hotkeys + dash visibility from ~/.config/saphire/config.toml
+    let mut hide_tray = false;
+    match Config::load() {
+        Ok(cfg) => {
+            hide_tray = cfg.hide_tray_icon;
+            if let Err(e) = crate::session::apply(&cfg) {
+                eprintln!("saphire: session settings: {e:#}");
+            }
+        }
+        Err(e) => eprintln!("saphire: config load: {e:#}"),
+    }
+
     let tray = GemTray {
         status: status.clone(),
         cmd_tx: cmd_tx.clone(),
+        hidden: hide_tray,
     };
     let tray_handle = tray.spawn().await.context("spawn tray icon")?;
 
     let mut ticker = tokio::time::interval(Duration::from_secs(3));
     ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
-    eprintln!("saphire: tray running ({})", status.mode_summary());
+    eprintln!(
+        "saphire: daemon running ({}){}",
+        status.mode_summary(),
+        if hide_tray { " [tray hidden]" } else { "" }
+    );
 
     loop {
         tokio::select! {
             _ = ticker.tick() => {
                 status = status::probe();
-                sync_tray(&tray_handle, &status).await;
+                hide_tray = Config::load().map(|c| c.hide_tray_icon).unwrap_or(false);
+                sync_tray(&tray_handle, &status, hide_tray).await;
             }
             maybe = cmd_rx.recv() => {
                 let Some(cmd) = maybe else { break; };
+                // Pick up hide_tray_icon changes immediately after settings save
+                hide_tray = Config::load().map(|c| c.hide_tray_icon).unwrap_or(hide_tray);
                 match cmd {
                     Command::GetStatus { reply } => {
                         status = status::probe();
                         let _ = reply.send(status.clone());
-                        sync_tray(&tray_handle, &status).await;
+                        sync_tray(&tray_handle, &status, hide_tray).await;
                     }
                     Command::Start { reply } => {
                         // pkexec + systemctl block; keep the async loop free for tray/status
@@ -59,7 +80,7 @@ pub async fn run_daemon() -> Result<()> {
                             .map_err(|e| e.to_string());
                         if let Ok(ref s) = r {
                             status = s.clone();
-                            sync_tray(&tray_handle, &status).await;
+                            sync_tray(&tray_handle, &status, hide_tray).await;
                         } else if let Err(ref e) = r {
                             eprintln!("saphire: start failed: {e}");
                         }
@@ -72,7 +93,7 @@ pub async fn run_daemon() -> Result<()> {
                             .map_err(|e| e.to_string());
                         if let Ok(ref s) = r {
                             status = s.clone();
-                            sync_tray(&tray_handle, &status).await;
+                            sync_tray(&tray_handle, &status, hide_tray).await;
                         } else if let Err(ref e) = r {
                             eprintln!("saphire: stop failed: {e}");
                         }
@@ -92,7 +113,7 @@ pub async fn run_daemon() -> Result<()> {
                         .map_err(|e| e.to_string());
                         if let Ok(ref s) = r {
                             status = s.clone();
-                            sync_tray(&tray_handle, &status).await;
+                            sync_tray(&tray_handle, &status, hide_tray).await;
                         } else if let Err(ref e) = r {
                             eprintln!("saphire: toggle failed: {e}");
                         }
@@ -105,7 +126,7 @@ pub async fn run_daemon() -> Result<()> {
                             .map_err(|e| e.to_string());
                         if let Ok(ref s) = r {
                             status = s.clone();
-                            sync_tray(&tray_handle, &status).await;
+                            sync_tray(&tray_handle, &status, hide_tray).await;
                         } else if let Err(ref e) = r {
                             eprintln!("saphire: set-mode failed: {e}");
                         }
@@ -118,7 +139,7 @@ pub async fn run_daemon() -> Result<()> {
                             .map_err(|e| e.to_string());
                         if let Ok(ref s) = r {
                             status = s.clone();
-                            sync_tray(&tray_handle, &status).await;
+                            sync_tray(&tray_handle, &status, hide_tray).await;
                         } else if let Err(ref e) = r {
                             eprintln!("saphire: install failed: {e}");
                         }
@@ -131,7 +152,7 @@ pub async fn run_daemon() -> Result<()> {
                             .map_err(|e| e.to_string());
                         if let Ok(ref s) = r {
                             status = s.clone();
-                            sync_tray(&tray_handle, &status).await;
+                            sync_tray(&tray_handle, &status, hide_tray).await;
                         } else if let Err(ref e) = r {
                             eprintln!("saphire: uninstall failed: {e}");
                         }
@@ -153,10 +174,11 @@ pub async fn run_daemon() -> Result<()> {
     Ok(())
 }
 
-async fn sync_tray(handle: &ksni::Handle<GemTray>, status: &FixStatus) {
+async fn sync_tray(handle: &ksni::Handle<GemTray>, status: &FixStatus, hide_tray: bool) {
     handle
         .update(|tray| {
             tray.apply_status(status);
+            tray.set_hidden(hide_tray);
         })
         .await;
 }

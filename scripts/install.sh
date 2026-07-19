@@ -67,6 +67,9 @@ if command -v update-desktop-database >/dev/null 2>&1; then
   update-desktop-database "$APP_DIR" 2>/dev/null || true
 fi
 
+echo "==> Applying desktop hotkeys + dash settings"
+"$BIN_DIR/saphire" apply-session 2>/dev/null || true
+
 echo "==> Starting tray daemon"
 "$BIN_DIR/saphire" daemon &
 sleep 0.5
@@ -78,6 +81,10 @@ echo "  Helper:    $HELPER_DEST"
 echo "  App menu:  Saphire (pin to dash if you like)"
 echo "  Autostart: $AUTOSTART_DIR/saphire.desktop"
 echo "  Icon:      Sapphire gem (bright when relay on)"
+echo ""
+echo "Hotkeys (GNOME, customizable in Settings):"
+echo "  Super+Shift+S       toggle camera (with notification)"
+echo "  Super+Shift+Ctrl+S  open Saphire settings"
 echo ""
 echo "Open UI:        saphire"
 echo "Tray only:      saphire daemon"

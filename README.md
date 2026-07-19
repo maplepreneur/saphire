@@ -39,6 +39,11 @@ That way the physical camera isn’t bounced every time Meet, Zoom, or OBS touch
 - Change frame rate: **30 · 15 · 10** fps (lower = less heat / CPU)  
 - Install / uninstall the Opal C1 fix (v4l2loopback + udev + systemd)  
 - Background tray + autostart + app grid / dash launcher  
+- **Hide from dash** — optional; remove Saphire from the app launcher  
+- **Hide tray icon** — optional; run headless with hotkeys only  
+- **Global hotkeys** (GNOME, customizable):  
+  - `Super+Shift+S` — toggle camera (notification: wait for the LED)  
+  - `Super+Shift+Ctrl+S` — open settings  
 
 ## Requirements
 
