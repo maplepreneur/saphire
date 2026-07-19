@@ -1,6 +1,6 @@
 [package]
 name = "saphire"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
 description = "Saphire — manage the Opal C1 virtual camera relay"
 license = "MIT"
@@ -19,6 +19,7 @@ clap = { version = "4", features = ["derive"] }
 dirs = "5"
 gtk4 = { version = "0.9", features = ["v4_10"] }
 ksni = "0.3"
+libc = "0.2"
 libadwaita = { version = "0.7", features = ["v1_4"] }
 png = "0.17"
 serde = { version = "1", features = ["derive"] }

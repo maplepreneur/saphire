@@ -6,7 +6,13 @@ use zbus::{connection::Builder, interface, Connection, proxy};
 
 use crate::status::FixStatus;
 
-pub const BUS_NAME: &str = "org.voxelnorth.Saphire";
+/// Session-bus name for the tray daemon IPC.
+///
+/// Must **not** match the GTK application id (`org.voxelnorth.Saphire`).
+/// GtkApplication claims that name and expects `org.gtk.Application` /
+/// `org.gtk.Actions`; if the daemon owns it instead, opening preferences fails
+/// with `UnknownInterface: org.gtk.Actions`.
+pub const BUS_NAME: &str = "org.voxelnorth.Saphire.Daemon";
 pub const OBJECT_PATH: &str = "/org/voxelnorth/Saphire";
 
 pub enum Command {
@@ -212,7 +218,7 @@ pub async fn connect_as_daemon(
 }
 
 #[proxy(
-    default_service = "org.voxelnorth.Saphire",
+    default_service = "org.voxelnorth.Saphire.Daemon",
     default_path = "/org/voxelnorth/Saphire",
     interface = "org.voxelnorth.Saphire1"
 )]

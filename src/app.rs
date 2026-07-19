@@ -1,5 +1,6 @@
 //! Daemon: tray + D-Bus control interface.
 
+use std::os::unix::process::CommandExt;
 use std::process::Command as StdCommand;
 use std::time::Duration;
 
@@ -14,6 +15,9 @@ use crate::status::{self, FixStatus};
 use crate::tray::GemTray;
 
 pub async fn run_daemon() -> Result<()> {
+    // NOTE: Do not set SIGCHLD to SIG_IGN — that breaks `std::process::Command`
+    // waits (helper status/start/stop all report failure, tray stuck "off").
+
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<Command>();
 
     let _conn = ipc::connect_as_daemon(cmd_tx.clone())
@@ -48,55 +52,88 @@ pub async fn run_daemon() -> Result<()> {
                         sync_tray(&tray_handle, &status).await;
                     }
                     Command::Start { reply } => {
-                        let r = helper::start().map_err(|e| e.to_string());
+                        // pkexec + systemctl block; keep the async loop free for tray/status
+                        let r = tokio::task::spawn_blocking(helper::start)
+                            .await
+                            .unwrap_or_else(|e| Err(anyhow::anyhow!("start task: {e}")))
+                            .map_err(|e| e.to_string());
                         if let Ok(ref s) = r {
                             status = s.clone();
                             sync_tray(&tray_handle, &status).await;
+                        } else if let Err(ref e) = r {
+                            eprintln!("saphire: start failed: {e}");
                         }
                         let _ = reply.send(r);
                     }
                     Command::Stop { reply } => {
-                        let r = helper::stop().map_err(|e| e.to_string());
+                        let r = tokio::task::spawn_blocking(helper::stop)
+                            .await
+                            .unwrap_or_else(|e| Err(anyhow::anyhow!("stop task: {e}")))
+                            .map_err(|e| e.to_string());
                         if let Ok(ref s) = r {
                             status = s.clone();
                             sync_tray(&tray_handle, &status).await;
+                        } else if let Err(ref e) = r {
+                            eprintln!("saphire: stop failed: {e}");
                         }
                         let _ = reply.send(r);
                     }
                     Command::Toggle { reply } => {
-                        let r = if status.active {
-                            helper::stop()
-                        } else {
-                            helper::start()
-                        }
+                        let want_start = !status.active;
+                        let r = tokio::task::spawn_blocking(move || {
+                            if want_start {
+                                helper::start()
+                            } else {
+                                helper::stop()
+                            }
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(anyhow::anyhow!("toggle task: {e}")))
                         .map_err(|e| e.to_string());
                         if let Ok(ref s) = r {
                             status = s.clone();
                             sync_tray(&tray_handle, &status).await;
+                        } else if let Err(ref e) = r {
+                            eprintln!("saphire: toggle failed: {e}");
                         }
                         let _ = reply.send(r);
                     }
                     Command::SetMode { width, height, fps, reply } => {
-                        let r = helper::set_mode(width, height, fps).map_err(|e| e.to_string());
+                        let r = tokio::task::spawn_blocking(move || helper::set_mode(width, height, fps))
+                            .await
+                            .unwrap_or_else(|e| Err(anyhow::anyhow!("set-mode task: {e}")))
+                            .map_err(|e| e.to_string());
                         if let Ok(ref s) = r {
                             status = s.clone();
                             sync_tray(&tray_handle, &status).await;
+                        } else if let Err(ref e) = r {
+                            eprintln!("saphire: set-mode failed: {e}");
                         }
                         let _ = reply.send(r);
                     }
                     Command::Install { reply } => {
-                        let r = helper::install().map_err(|e| e.to_string());
+                        let r = tokio::task::spawn_blocking(helper::install)
+                            .await
+                            .unwrap_or_else(|e| Err(anyhow::anyhow!("install task: {e}")))
+                            .map_err(|e| e.to_string());
                         if let Ok(ref s) = r {
                             status = s.clone();
                             sync_tray(&tray_handle, &status).await;
+                        } else if let Err(ref e) = r {
+                            eprintln!("saphire: install failed: {e}");
                         }
                         let _ = reply.send(r);
                     }
                     Command::Uninstall { reply } => {
-                        let r = helper::uninstall().map_err(|e| e.to_string());
+                        let r = tokio::task::spawn_blocking(helper::uninstall)
+                            .await
+                            .unwrap_or_else(|e| Err(anyhow::anyhow!("uninstall task: {e}")))
+                            .map_err(|e| e.to_string());
                         if let Ok(ref s) = r {
                             status = s.clone();
                             sync_tray(&tray_handle, &status).await;
+                        } else if let Err(ref e) = r {
+                            eprintln!("saphire: uninstall failed: {e}");
                         }
                         let _ = reply.send(r);
                     }
@@ -125,10 +162,52 @@ async fn sync_tray(handle: &ksni::Handle<GemTray>, status: &FixStatus) {
 }
 
 fn spawn_preferences() {
-    if let Ok(exe) = std::env::current_exe() {
-        let _ = StdCommand::new(exe).arg("preferences").spawn();
-    } else {
-        let _ = StdCommand::new("saphire").arg("preferences").spawn();
+    let exe = std::env::current_exe().unwrap_or_else(|_| "saphire".into());
+    let mut cmd = StdCommand::new(&exe);
+    cmd.arg("preferences");
+    // Double-fork + setsid so the preferences process is reparented to init
+    // and does not become a zombie under the daemon (and does not require
+    // SIG_IGN on SIGCHLD, which breaks helper Command waits).
+    unsafe {
+        cmd.pre_exec(|| {
+            // SAFETY: only async-signal-safe calls (fork, setsid, _exit).
+            match libc::fork() {
+                -1 => Err(std::io::Error::last_os_error()),
+                0 => {
+                    if libc::setsid() == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    // Continue into exec as the detached grandchild.
+                    Ok(())
+                }
+                _ => {
+                    // Intermediate child: exit so Command::spawn can wait cleanly.
+                    libc::_exit(0);
+                }
+            }
+        });
+    }
+    match cmd.spawn() {
+        Ok(mut child) => {
+            // Intermediate exits immediately after forking the real prefs window.
+            match child.wait() {
+                Ok(status) if status.success() => {
+                    eprintln!("saphire: opened preferences");
+                }
+                Ok(status) => {
+                    eprintln!("saphire: preferences launcher exited with {status}");
+                }
+                Err(e) => {
+                    eprintln!("saphire: failed to reap preferences launcher: {e}");
+                }
+            }
+        }
+        Err(e) => {
+            eprintln!(
+                "saphire: failed to open preferences via {}: {e}",
+                exe.display()
+            );
+        }
     }
 }
 
