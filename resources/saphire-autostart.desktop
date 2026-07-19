@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Saphire
+Comment=Opal C1 virtual camera tray
+Exec=saphire daemon
+Icon=saphire
+Terminal=false
+Categories=Utility;System;
+X-GNOME-Autostart-enabled=true
+NoDisplay=true

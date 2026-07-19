@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Saphire
+GenericName=Opal C1 Camera Manager
+Comment=Manage the Opal C1 virtual camera relay
+Exec=saphire
+Icon=saphire
+Terminal=false
+Categories=Utility;System;AudioVideo;
+Keywords=camera;webcam;opal;v4l2;virtual;
+StartupNotify=true
+StartupWMClass=saphire
+X-GNOME-UsesNotifications=false
