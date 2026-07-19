@@ -9,13 +9,14 @@ use std::thread;
 use anyhow::Result;
 use gtk4::glib;
 use gtk4::prelude::*;
-use gtk4::{Align, Box as GtkBox, Button, DropDown, Label, Orientation};
+use gtk4::{Align, Box as GtkBox, Button, DropDown, Entry, Label, Orientation, Switch};
 use libadwaita::prelude::*;
 use libadwaita::{ActionRow, Application, ApplicationWindow, HeaderBar, PreferencesGroup};
 use tokio::runtime::Runtime;
 
 use crate::config::{resolution_dims, resolution_label, Config, FPS_OPTIONS, RESOLUTIONS};
 use crate::ipc::Client;
+use crate::session;
 use crate::status::FixStatus;
 
 const APP_ID: &str = "org.voxelnorth.Saphire";
@@ -252,6 +253,80 @@ fn build_window(app: &Application, rt: Arc<Runtime>) -> Result<()> {
 
     page.append(&stream_group);
 
+    // ── Desktop & hotkeys ───────────────────────────────────────────
+    let user_cfg = Config::load().unwrap_or_default();
+
+    let desktop_group = PreferencesGroup::new();
+    desktop_group.set_title("Desktop");
+    desktop_group.set_description(Some(
+        "Appearance and global shortcuts (GNOME / Zorin). Changes apply immediately.",
+    ));
+
+    let hide_dash_switch = Switch::new();
+    hide_dash_switch.set_active(user_cfg.hide_dash_icon);
+    hide_dash_switch.set_valign(Align::Center);
+    let hide_dash_row = ActionRow::new();
+    hide_dash_row.set_title("Hide from app grid / dash");
+    hide_dash_row.set_subtitle("Removes Saphire from the launcher list");
+    hide_dash_row.add_suffix(&hide_dash_switch);
+    hide_dash_row.set_activatable_widget(Some(&hide_dash_switch));
+    desktop_group.add(&hide_dash_row);
+
+    let hide_tray_switch = Switch::new();
+    hide_tray_switch.set_active(user_cfg.hide_tray_icon);
+    hide_tray_switch.set_valign(Align::Center);
+    let hide_tray_row = ActionRow::new();
+    hide_tray_row.set_title("Hide tray icon");
+    hide_tray_row.set_subtitle(
+        "Hides the gem in the system tray (use hotkeys or `saphire` to control)",
+    );
+    hide_tray_row.add_suffix(&hide_tray_switch);
+    hide_tray_row.set_activatable_widget(Some(&hide_tray_switch));
+    desktop_group.add(&hide_tray_row);
+
+    let hotkeys_switch = Switch::new();
+    hotkeys_switch.set_active(user_cfg.hotkeys_enabled);
+    hotkeys_switch.set_valign(Align::Center);
+    let hotkeys_row = ActionRow::new();
+    hotkeys_row.set_title("Enable global hotkeys");
+    hotkeys_row.set_subtitle("Registers shortcuts with GNOME Settings");
+    hotkeys_row.add_suffix(&hotkeys_switch);
+    hotkeys_row.set_activatable_widget(Some(&hotkeys_switch));
+    desktop_group.add(&hotkeys_row);
+
+    let toggle_entry = Entry::new();
+    toggle_entry.set_text(&session::from_gnome_accelerator(&user_cfg.hotkey_toggle));
+    toggle_entry.set_placeholder_text(Some("Super+Shift+S"));
+    toggle_entry.set_width_chars(18);
+    toggle_entry.set_valign(Align::Center);
+    let toggle_hk_row = ActionRow::new();
+    toggle_hk_row.set_title("Toggle camera");
+    toggle_hk_row.set_subtitle("Default Super+Shift+S — shows a notification");
+    toggle_hk_row.add_suffix(&toggle_entry);
+    desktop_group.add(&toggle_hk_row);
+
+    let settings_entry = Entry::new();
+    settings_entry.set_text(&session::from_gnome_accelerator(&user_cfg.hotkey_settings));
+    settings_entry.set_placeholder_text(Some("Super+Shift+Ctrl+S"));
+    settings_entry.set_width_chars(18);
+    settings_entry.set_valign(Align::Center);
+    let settings_hk_row = ActionRow::new();
+    settings_hk_row.set_title("Open settings");
+    settings_hk_row.set_subtitle("Default Super+Shift+Ctrl+S");
+    settings_hk_row.add_suffix(&settings_entry);
+    desktop_group.add(&settings_hk_row);
+
+    let apply_desktop_btn = Button::with_label("Apply desktop settings");
+    apply_desktop_btn.add_css_class("suggested-action");
+    apply_desktop_btn.set_halign(Align::Start);
+    let apply_desktop_row = ActionRow::new();
+    apply_desktop_row.set_title("Apply");
+    apply_desktop_row.set_subtitle("Save config and update GNOME keybindings");
+    apply_desktop_row.add_suffix(&apply_desktop_btn);
+    desktop_group.add(&apply_desktop_row);
+
+    page.append(&desktop_group);
+
     // ── Install ─────────────────────────────────────────────────────
     let install_group = PreferencesGroup::new();
     install_group.set_title("Installation");
@@ -281,9 +356,9 @@ fn build_window(app: &Application, rt: Arc<Runtime>) -> Result<()> {
     help_group.set_title("Tips");
     let help = Label::new(Some(
         "• In Zoom/Meet/OBS pick “Saphire”, not the raw Opal device.\n\
-         • After Start, wait ~3s for the camera LED; then open Meet’s camera list.\n\
+         • Super+Shift+S toggles the camera (notification + wait for the LED).\n\
+         • Super+Shift+Ctrl+S opens this window (hotkeys are customizable above).\n\
          • Prefer 1080p@30 for calls. 4K@30 keeps the CPU hot and confuses some browsers.\n\
-         • If the virtual cam is missing from Meet, click Start again or re-open the tab.\n\
          • Camera LED stays on while the relay is running.",
     ));
     help.set_wrap(true);
@@ -380,6 +455,71 @@ fn build_window(app: &Application, rt: Arc<Runtime>) -> Result<()> {
                 let _ = cfg.save();
                 Ok(s)
             });
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        let hide_dash_switch = hide_dash_switch.clone();
+        let hide_tray_switch = hide_tray_switch.clone();
+        let hotkeys_switch = hotkeys_switch.clone();
+        let toggle_entry = toggle_entry.clone();
+        let settings_entry = settings_entry.clone();
+        apply_desktop_btn.connect_clicked(move |_| {
+            let st = state.borrow();
+            let mut cfg = Config::load().unwrap_or_default();
+            cfg.hide_dash_icon = hide_dash_switch.is_active();
+            cfg.hide_tray_icon = hide_tray_switch.is_active();
+            cfg.hotkeys_enabled = hotkeys_switch.is_active();
+
+            let toggle_raw = toggle_entry.text().to_string();
+            let settings_raw = settings_entry.text().to_string();
+            match session::to_gnome_accelerator(&toggle_raw) {
+                Ok(a) => cfg.hotkey_toggle = a,
+                Err(e) => {
+                    st.feedback
+                        .set_text(&format!("Toggle hotkey invalid: {e}"));
+                    return;
+                }
+            }
+            match session::to_gnome_accelerator(&settings_raw) {
+                Ok(a) => cfg.hotkey_settings = a,
+                Err(e) => {
+                    st.feedback
+                        .set_text(&format!("Settings hotkey invalid: {e}"));
+                    return;
+                }
+            }
+
+            // Normalize entry fields to pretty form
+            toggle_entry.set_text(&session::from_gnome_accelerator(&cfg.hotkey_toggle));
+            settings_entry.set_text(&session::from_gnome_accelerator(&cfg.hotkey_settings));
+
+            if let Err(e) = cfg.save() {
+                st.feedback.set_text(&format!("Could not save config: {e}"));
+                return;
+            }
+            match session::apply(&cfg) {
+                Ok(()) => {
+                    let mut msg = format!(
+                        "Desktop settings saved. Toggle: {} · Settings: {}",
+                        session::from_gnome_accelerator(&cfg.hotkey_toggle),
+                        session::from_gnome_accelerator(&cfg.hotkey_settings)
+                    );
+                    if cfg.hide_tray_icon {
+                        msg.push_str(" · Tray hidden (takes effect within a few seconds).");
+                    }
+                    if cfg.hide_tray_icon && cfg.hide_dash_icon && !cfg.hotkeys_enabled {
+                        msg.push_str(
+                            " Warning: tray, dash, and hotkeys are all off — use `saphire` in a terminal.",
+                        );
+                    }
+                    st.feedback.set_text(&msg);
+                }
+                Err(e) => {
+                    st.feedback
+                        .set_text(&format!("Saved config, but applying failed: {e:#}"));
+                }
+            }
         });
     }
     {

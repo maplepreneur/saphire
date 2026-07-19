@@ -10,4 +10,5 @@ Categories=Utility;System;AudioVideo;
 Keywords=camera;webcam;opal;v4l2;virtual;
 StartupNotify=true
 StartupWMClass=saphire
-X-GNOME-UsesNotifications=false
+X-GNOME-UsesNotifications=true
+NoDisplay=false

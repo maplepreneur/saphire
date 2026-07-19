@@ -1,7 +1,7 @@
 //! StatusNotifierItem tray (sapphire gem).
 
 use ksni::menu::*;
-use ksni::{ToolTip, Tray};
+use ksni::{Status, ToolTip, Tray};
 use tokio::sync::mpsc;
 
 use crate::icons;
@@ -11,11 +11,17 @@ use crate::status::FixStatus;
 pub struct GemTray {
     pub status: FixStatus,
     pub cmd_tx: mpsc::UnboundedSender<Command>,
+    /// When true, report Status::Passive so hosts hide the tray icon.
+    pub hidden: bool,
 }
 
 impl GemTray {
     pub fn apply_status(&mut self, status: &FixStatus) {
         self.status = status.clone();
+    }
+
+    pub fn set_hidden(&mut self, hidden: bool) {
+        self.hidden = hidden;
     }
 
     fn send_toggle(&self) {
@@ -56,6 +62,15 @@ impl Tray for GemTray {
             "Saphire: relay off".into()
         } else {
             "Saphire: not installed".into()
+        }
+    }
+
+    fn status(&self) -> Status {
+        // Passive = host should not show the icon (hide tray setting).
+        if self.hidden {
+            Status::Passive
+        } else {
+            Status::Active
         }
     }
 
