@@ -1,6 +1,7 @@
 //! Daemon: tray + D-Bus control interface.
 
 use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
 use std::process::Command as StdCommand;
 use std::time::Duration;
 
@@ -15,9 +16,85 @@ use crate::ipc::{self, Command};
 use crate::status::{self, FixStatus};
 use crate::tray::GemTray;
 
+/// True when this process is in a *system* unit cgroup (e.g. keyd.service).
+///
+/// Super+Shift+S is bound in keyd; if that hotkey is the first thing to start
+/// the daemon, the process inherits `system.slice/keyd.service`. pkexec then
+/// cannot reach the graphical polkit agent and start/stop fail with:
+/// "Error creating textual authentication agent... /dev/tty".
+fn in_foreign_system_cgroup() -> bool {
+    let Ok(cgroup) = std::fs::read_to_string("/proc/self/cgroup") else {
+        return false;
+    };
+    // system.slice unit that is not a user session / app launched from the session
+    cgroup.contains("system.slice/") && !cgroup.contains("user@") && !cgroup.contains("session-")
+}
+
+/// Re-exec the daemon under `systemd-run --user` so polkit/pkexec work.
+///
+/// Returns `Ok(true)` if a replacement process was started and this process
+/// should exit immediately. `Ok(false)` means we are already in a good scope.
+fn reexec_into_user_scope_if_needed() -> Result<bool> {
+    if !in_foreign_system_cgroup() {
+        return Ok(false);
+    }
+    if std::env::var_os("SAPHIRE_USER_SCOPE").is_some() {
+        // Avoid infinite re-exec if systemd-run is unavailable / misconfigured.
+        eprintln!("saphire: still under system cgroup after re-exec; continuing anyway");
+        return Ok(false);
+    }
+
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("saphire"));
+    eprintln!("saphire: re-exec into user session scope (was under system service cgroup)");
+
+    let mut cmd = StdCommand::new("systemd-run");
+    cmd.args([
+        "--user",
+        "--scope",
+        "--collect",
+        "--quiet",
+        // Do not wait for the long-lived daemon; only enqueue the scope.
+        "--no-block",
+        "--setenv=SAPHIRE_USER_SCOPE=1",
+    ]);
+    // Preserve session bus / display for the new scope when present.
+    for key in [
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+        "XDG_RUNTIME_DIR",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "XAUTHORITY",
+    ] {
+        if let Ok(val) = std::env::var(key) {
+            cmd.arg(format!("--setenv={key}={val}"));
+        }
+    }
+    cmd.arg(&exe).arg("daemon");
+
+    match cmd.status() {
+        Ok(status) if status.success() => Ok(true),
+        Ok(status) => {
+            anyhow::bail!(
+                "systemd-run --user failed (exit {:?}); start Saphire from the session instead",
+                status.code()
+            );
+        }
+        Err(e) => {
+            // No systemd-run — fall back to continuing (start/stop may still fail).
+            eprintln!("saphire: systemd-run unavailable ({e}); daemon may lack polkit GUI auth");
+            Ok(false)
+        }
+    }
+}
+
 pub async fn run_daemon() -> Result<()> {
     // NOTE: Do not set SIGCHLD to SIG_IGN — that breaks `std::process::Command`
     // waits (helper status/start/stop all report failure, tray stuck "off").
+
+    if reexec_into_user_scope_if_needed()? {
+        // Replacement daemon is running under a user scope.
+        return Ok(());
+    }
 
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<Command>();
 
@@ -44,7 +121,32 @@ pub async fn run_daemon() -> Result<()> {
         cmd_tx: cmd_tx.clone(),
         hidden: hide_tray,
     };
-    let tray_handle = tray.spawn().await.context("spawn tray icon")?;
+    // At login, AppIndicator / StatusNotifierWatcher can lag autostart by a second.
+    let tray_handle = {
+        let mut last_err: Option<String> = None;
+        let mut handle = None;
+        for attempt in 1..=15 {
+            match tray.clone().spawn().await {
+                Ok(h) => {
+                    handle = Some(h);
+                    break;
+                }
+                Err(e) => {
+                    last_err = Some(e.to_string());
+                    if attempt < 15 {
+                        eprintln!("saphire: tray not ready (attempt {attempt}/15), retrying…");
+                        tokio::time::sleep(Duration::from_millis(400)).await;
+                    }
+                }
+            }
+        }
+        handle.with_context(|| {
+            format!(
+                "spawn tray icon: {}",
+                last_err.unwrap_or_else(|| "unknown error".into())
+            )
+        })?
+    };
 
     let mut ticker = tokio::time::interval(Duration::from_secs(3));
     ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -119,8 +221,18 @@ pub async fn run_daemon() -> Result<()> {
                         }
                         let _ = reply.send(r);
                     }
-                    Command::SetMode { width, height, fps, reply } => {
-                        let r = tokio::task::spawn_blocking(move || helper::set_mode(width, height, fps))
+                    Command::SetMode {
+                        width,
+                        height,
+                        fps,
+                        zoom,
+                        pan_x,
+                        pan_y,
+                        reply,
+                    } => {
+                        let r = tokio::task::spawn_blocking(move || {
+                            helper::set_mode(width, height, fps, zoom, pan_x, pan_y)
+                        })
                             .await
                             .unwrap_or_else(|e| Err(anyhow::anyhow!("set-mode task: {e}")))
                             .map_err(|e| e.to_string());
@@ -237,12 +349,45 @@ pub async fn ensure_daemon() -> Result<()> {
     if ipc::Client::connect().await.is_ok() {
         return Ok(());
     }
-    let exe = std::env::current_exe().unwrap_or_else(|_| "saphire".into());
-    StdCommand::new(exe)
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("saphire"));
+
+    // Prefer a user session scope so the daemon is never left under keyd.service
+    // (or another system unit) when first launched from a hotkey.
+    let via_systemd = StdCommand::new("systemd-run")
+        .args([
+            "--user",
+            "--scope",
+            "--collect",
+            "--quiet",
+            "--no-block",
+            "--setenv=SAPHIRE_USER_SCOPE=1",
+        ])
+        .arg(&exe)
         .arg("daemon")
-        .spawn()
-        .context("spawn saphire daemon")?;
-    for _ in 0..30 {
+        .status();
+
+    match via_systemd {
+        Ok(status) if status.success() => {}
+        Ok(status) => {
+            eprintln!(
+                "saphire: systemd-run --user exited {:?}; falling back to plain spawn",
+                status.code()
+            );
+            StdCommand::new(&exe)
+                .arg("daemon")
+                .spawn()
+                .context("spawn saphire daemon")?;
+        }
+        Err(e) => {
+            eprintln!("saphire: systemd-run unavailable ({e}); plain spawn");
+            StdCommand::new(&exe)
+                .arg("daemon")
+                .spawn()
+                .context("spawn saphire daemon")?;
+        }
+    }
+
+    for _ in 0..50 {
         tokio::time::sleep(Duration::from_millis(100)).await;
         if ipc::Client::connect().await.is_ok() {
             return Ok(());

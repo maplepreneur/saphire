@@ -29,7 +29,11 @@ Saphire installs a **virtual camera** relay:
 2. Apps use **Saphire** (`/dev/video10`) instead of the raw device  
 3. You can **turn the relay on/off**, change resolution, and change frame rate from a tray app  
 
-That way the physical camera isn’t bounced every time Meet, Zoom, or OBS touches it — and you can shut the relay off when you’re done to save power.
+That way the physical camera isn’t bounced every time Meet or Zoom touches it — and you can shut the relay off when you’re done to save power.
+
+| Device | Name | Who writes it | Who reads it |
+|--------|------|---------------|--------------|
+| `/dev/video10` | **Saphire** | Opal relay (this app) | Meet, Zoom, Saphire preview |
 
 ## Features
 
@@ -69,6 +73,7 @@ saphire              # control window
 saphire daemon       # tray only
 saphire status
 saphire set --res 1080p --fps 30
+saphire set --res 1080p --fps 30 --zoom 160 --pan-x 0 --pan-y -10
 saphire start | stop
 saphire install-fix
 saphire uninstall-fix
@@ -78,12 +83,41 @@ saphire uninstall-fix
 
 1. Install the fix from Saphire (**Install fix**) or `saphire install-fix`  
 2. Leave the **relay on** while you need the camera  
-3. In Zoom, Meet, OBS, etc., choose **Saphire** — not the raw Opal device  
+3. In Zoom, Meet, etc., choose **Saphire** — not the raw Opal device
 4. When you’re done, **turn the relay off** to free CPU and power  
 
 The camera LED stays on while the relay is running (by design).
 
 For everyday calls, **1080p @ 30** is a good balance of quality and load. 4K@30 works but runs warmer.
+
+### Framing: 4K in → 1080p out
+
+This is the intended path for Meet/Zoom:
+
+```text
+Opal C1 sensor (always 4K)
+        ↓
+   zoom / center / pan   (crop inside the 4K frame)
+        ↓
+Virtual camera “Saphire”  (output size you pick, e.g. 1080p)
+        ↓
+     Meet / Zoom
+```
+
+| Control | Range | Meaning |
+|---------|-------|---------|
+| **Output resolution** | 4K / 1440p / **1080p** / 720p | What apps receive (pick **1080p** for calls) |
+| **Zoom** | 100–400% | 100% = full 4K frame scaled down; 200% = 2× crop from 4K, then scale to output |
+| **Horizontal** | −100…100 | Pan left / right |
+| **Vertical** | −100…100 | Pan up / down |
+
+Example headshot for Meet:
+
+```bash
+saphire set --res 1080p --fps 30 --zoom 160 --pan-y -15
+```
+
+Stopping the relay only stops the GStreamer producer — it does **not** kill Firefox/Chrome that had Saphire open as a camera.
 
 ## Secure Boot
 

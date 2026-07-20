@@ -33,12 +33,15 @@ pub fn stopping() {
 pub fn started_ok() {
     send(
         "Saphire — on",
-        "Camera relay is running. Pick “Saphire” in Meet/Zoom/OBS.",
+        "Camera relay is running. Pick “Saphire” in Meet/Zoom.",
     );
 }
 
 pub fn stopped_ok() {
-    send("Saphire — off", "Camera relay stopped. Light should be off.");
+    send(
+        "Saphire — off",
+        "Camera relay stopped. Light should be off.",
+    );
 }
 
 pub fn failed(err: &str) {

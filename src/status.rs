@@ -25,6 +25,19 @@ pub struct FixStatus {
     pub height: u32,
     pub fps: u32,
     pub virtual_device: String,
+    /// Digital zoom percent (100 = full frame, 200 = 2×).
+    #[serde(default = "default_zoom")]
+    pub zoom: i32,
+    /// Horizontal pan −100…100 (left → right).
+    #[serde(default)]
+    pub pan_x: i32,
+    /// Vertical pan −100…100 (up → down).
+    #[serde(default)]
+    pub pan_y: i32,
+}
+
+fn default_zoom() -> i32 {
+    100
 }
 
 impl Default for FixStatus {
@@ -38,6 +51,9 @@ impl Default for FixStatus {
             height: 1080,
             fps: 30,
             virtual_device: VIRTUAL_DEV.into(),
+            zoom: 100,
+            pan_x: 0,
+            pan_y: 0,
         }
     }
 }
@@ -49,7 +65,14 @@ impl FixStatus {
         }
         let res = resolution_label(self.width, self.height);
         let state = if self.active { "on" } else { "off" };
-        format!("{res} · {} fps · {state}", self.fps)
+        if self.zoom != 100 || self.pan_x != 0 || self.pan_y != 0 {
+            format!(
+                "4K→{res} · {} fps · zoom {}% · {state}",
+                self.fps, self.zoom
+            )
+        } else {
+            format!("4K→{res} · {} fps · {state}", self.fps)
+        }
     }
 
     pub fn detail_lines(&self) -> Vec<String> {
@@ -62,10 +85,7 @@ impl FixStatus {
                     "not installed"
                 }
             ),
-            format!(
-                "Relay: {}",
-                if self.active { "running" } else { "stopped" }
-            ),
+            format!("Relay: {}", if self.active { "running" } else { "stopped" }),
             format!(
                 "Opal C1 USB: {}",
                 if self.camera_present {
@@ -75,7 +95,7 @@ impl FixStatus {
                 }
             ),
             format!(
-                "Virtual cam: {} ({})",
+                "Saphire cam: {} ({})",
                 self.virtual_device,
                 if self.virtual_present {
                     "present"
@@ -84,9 +104,13 @@ impl FixStatus {
                 }
             ),
             format!(
-                "Stream: {} @ {} fps",
+                "Output: {} @ {} fps (apps see this)",
                 resolution_label(self.width, self.height),
                 self.fps
+            ),
+            format!(
+                "Sensor: 4K → zoom {}% · pan {},{}",
+                self.zoom, self.pan_x, self.pan_y
             ),
         ]
     }
@@ -111,12 +135,24 @@ pub fn probe_local() -> FixStatus {
     s.camera_present = lsusb_has(OPAL_USB);
     s.virtual_present = Path::new(VIRTUAL_DEV).exists();
     s.virtual_device = VIRTUAL_DEV.into();
-    if let Some((w, h, fps)) = read_relay_conf() {
-        s.width = w;
-        s.height = h;
-        s.fps = fps;
+    if let Some(conf) = read_relay_conf() {
+        s.width = conf.width;
+        s.height = conf.height;
+        s.fps = conf.fps;
+        s.zoom = conf.zoom;
+        s.pan_x = conf.pan_x;
+        s.pan_y = conf.pan_y;
     }
     s
+}
+
+struct RelayConf {
+    width: u32,
+    height: u32,
+    fps: u32,
+    zoom: i32,
+    pan_x: i32,
+    pan_y: i32,
 }
 
 fn systemctl_active(unit: &str) -> bool {
@@ -141,25 +177,36 @@ fn lsusb_has(id: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn read_relay_conf() -> Option<(u32, u32, u32)> {
+fn read_relay_conf() -> Option<RelayConf> {
     let text = std::fs::read_to_string(RELAY_CONF).ok()?;
-    let mut w = 1920u32;
-    let mut h = 1080u32;
-    let mut fps = 30u32;
+    let mut conf = RelayConf {
+        width: 1920,
+        height: 1080,
+        fps: 30,
+        zoom: 100,
+        pan_x: 0,
+        pan_y: 0,
+    };
     for line in text.lines() {
         let line = line.trim();
         if line.starts_with('#') || line.is_empty() {
             continue;
         }
         if let Some(rest) = line.strip_prefix("RELAY_WIDTH=") {
-            w = rest.trim().parse().unwrap_or(w);
+            conf.width = rest.trim().parse().unwrap_or(conf.width);
         } else if let Some(rest) = line.strip_prefix("RELAY_HEIGHT=") {
-            h = rest.trim().parse().unwrap_or(h);
+            conf.height = rest.trim().parse().unwrap_or(conf.height);
         } else if let Some(rest) = line.strip_prefix("RELAY_FPS=") {
-            fps = rest.trim().parse().unwrap_or(fps);
+            conf.fps = rest.trim().parse().unwrap_or(conf.fps);
+        } else if let Some(rest) = line.strip_prefix("RELAY_ZOOM=") {
+            conf.zoom = rest.trim().parse().unwrap_or(conf.zoom);
+        } else if let Some(rest) = line.strip_prefix("RELAY_PAN_X=") {
+            conf.pan_x = rest.trim().parse().unwrap_or(conf.pan_x);
+        } else if let Some(rest) = line.strip_prefix("RELAY_PAN_Y=") {
+            conf.pan_y = rest.trim().parse().unwrap_or(conf.pan_y);
         }
     }
-    Some((w, h, fps))
+    Some(conf)
 }
 
 /// Parse JSON status from helper stdout.
