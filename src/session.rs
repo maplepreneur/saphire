@@ -77,7 +77,10 @@ pub fn apply_dash_visibility(hide: bool) -> Result<()> {
             lines.push(format!("NoDisplay={}", if hide { "true" } else { "false" }));
         }
         // Ensure notifications are allowed for hotkey feedback
-        if !lines.iter().any(|l| l.starts_with("X-GNOME-UsesNotifications=")) {
+        if !lines
+            .iter()
+            .any(|l| l.starts_with("X-GNOME-UsesNotifications="))
+        {
             lines.push("X-GNOME-UsesNotifications=true".into());
         } else {
             for line in &mut lines {
@@ -123,12 +126,7 @@ fn gsettings_set(schema: &str, key: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
-fn gsettings_set_reloc(
-    schema: &str,
-    path: &str,
-    key: &str,
-    value: &str,
-) -> Result<()> {
+fn gsettings_set_reloc(schema: &str, path: &str, key: &str, value: &str) -> Result<()> {
     // gsettings set SCHEMA:PATH key value
     let schema_path = format!("{schema}:{path}");
     let status = Command::new("gsettings")
@@ -267,7 +265,12 @@ fn apply_gnome_hotkeys(cfg: &Config) -> Result<()> {
     let toggle_path = kb_path(TOGGLE_KB_ID);
     let settings_path = kb_path(SETTINGS_KB_ID);
 
-    gsettings_set_reloc(schema_custom, &toggle_path, "name", "'Saphire: toggle camera'")?;
+    gsettings_set_reloc(
+        schema_custom,
+        &toggle_path,
+        "name",
+        "'Saphire: toggle camera'",
+    )?;
     gsettings_set_reloc(
         schema_custom,
         &toggle_path,

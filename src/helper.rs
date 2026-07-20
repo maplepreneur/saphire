@@ -92,9 +92,19 @@ pub fn stop() -> Result<FixStatus> {
     run_pkexec(&["stop"])
 }
 
-pub fn set_mode(width: u32, height: u32, fps: u32) -> Result<FixStatus> {
+pub fn set_mode(
+    width: u32,
+    height: u32,
+    fps: u32,
+    zoom: i32,
+    pan_x: i32,
+    pan_y: i32,
+) -> Result<FixStatus> {
     let w = width.to_string();
     let h = height.to_string();
     let f = fps.to_string();
-    run_pkexec(&["set-mode", &w, &h, &f])
+    let z = zoom.to_string();
+    let px = pan_x.to_string();
+    let py = pan_y.to_string();
+    run_pkexec(&["set-mode", &w, &h, &f, &z, &px, &py])
 }

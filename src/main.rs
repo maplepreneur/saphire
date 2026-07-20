@@ -6,6 +6,7 @@ mod helper;
 mod icons;
 mod ipc;
 mod notify;
+mod preview;
 mod session;
 mod status;
 mod tray;
@@ -50,14 +51,24 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         notify: bool,
     },
-    /// Set resolution and frame rate
+    /// Set resolution, frame rate, and optional framing (zoom / pan)
     Set {
-        /// Resolution: 4K, 1440p, 1080p, 720p
+        /// Virtual camera *output* resolution: 4K, 1440p, 1080p, 720p
+        /// (sensor is always captured at 4K, then cropped/scaled to this)
         #[arg(long = "res", default_value = "1080p")]
         res: String,
         /// Frame rate: 30, 15, or 10
         #[arg(long, default_value_t = 30)]
         fps: u32,
+        /// Digital zoom percent (100–400) inside the 4K sensor frame.
+        #[arg(long, default_value_t = 100)]
+        zoom: i32,
+        /// Horizontal pan −100…100 (negative = left)
+        #[arg(long = "pan-x", default_value_t = 0)]
+        pan_x: i32,
+        /// Vertical pan −100…100 (negative = up)
+        #[arg(long = "pan-y", default_value_t = 0)]
+        pan_y: i32,
     },
     /// Install the Opal C1 virtual camera fix
     InstallFix,
@@ -163,16 +174,28 @@ async fn async_main(cmd: Commands) -> Result<()> {
                 }
             }
         }
-        Commands::Set { res, fps } => {
+        Commands::Set {
+            res,
+            fps,
+            zoom,
+            pan_x,
+            pan_y,
+        } => {
             if !FPS_OPTIONS.contains(&fps) {
                 anyhow::bail!("fps must be one of {:?}", FPS_OPTIONS);
+            }
+            if !(100..=400).contains(&zoom) {
+                anyhow::bail!("zoom must be between 100 and 400 (percent)");
+            }
+            if !(-100..=100).contains(&pan_x) || !(-100..=100).contains(&pan_y) {
+                anyhow::bail!("pan-x and pan-y must be between -100 and 100");
             }
             let (w, h) = resolution_dims(&res).ok_or_else(|| {
                 anyhow::anyhow!("unknown resolution {res:?}; use one of {:?}", RESOLUTIONS)
             })?;
             app::ensure_daemon().await?;
             let client = ipc::Client::connect().await?;
-            let s = client.set_mode(w, h, fps).await?;
+            let s = client.set_mode(w, h, fps, zoom, pan_x, pan_y).await?;
             print_status(&s);
             Ok(())
         }

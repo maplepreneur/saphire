@@ -9,15 +9,20 @@
 #   start
 #   stop
 #   restart
-#   set-mode <width> <height> <fps>
+#   set-mode <width> <height> <fps> [zoom] [pan-x] [pan-y]
 # =============================================================================
 set -euo pipefail
 
 OPAL_VENDOR="03e7"
 OPAL_PRODUCT="f63d"
+# Single loopback: /dev/video10 “Saphire” (Opal relay — apps/Meet/preview read this)
+# exclusive_caps=0 so CAPTURE stays visible while the relay is writing
+# (exclusive_caps=1 hid CAPTURE on this kernel and broke Meet + preview).
 VDEV_NUM=10
+VDEV_LABEL="Saphire"
 VDEV_MAX_W=3840
 VDEV_MAX_H=2160
+LOOPBACK_DEVICES=1
 
 UDEV_RULE="/etc/udev/rules.d/99-opal-c1-no-autosuspend.rules"
 RELAY_SCRIPT="/usr/local/bin/opal-c1-relay.sh"
@@ -28,6 +33,7 @@ WP_RULE_SYSTEM="/etc/wireplumber/main.lua.d/51-saphire-opal.lua"
 SAPHIRE_DIR="/etc/saphire"
 RELAY_CONF="${SAPHIRE_DIR}/relay.conf"
 SERVICE_NAME="opal-c1-relay.service"
+CAPTURE_BIN="/usr/local/lib/saphire/saphire-capture"
 
 die() { echo "error: $*" >&2; exit 1; }
 
@@ -39,14 +45,38 @@ require_root() {
 
 write_conf() {
     local w="$1" h="$2" fps="$3"
+    local zoom="${4:-}"
+    local pan_x="${5:-}"
+    local pan_y="${6:-}"
+    # Preserve framing when only resolution/fps is updated
+    [ -n "$zoom" ] || zoom=$(read_conf_var RELAY_ZOOM 100)
+    [ -n "$pan_x" ] || pan_x=$(read_conf_var RELAY_PAN_X 0)
+    [ -n "$pan_y" ] || pan_y=$(read_conf_var RELAY_PAN_Y 0)
+    # Clamp
+    case "$zoom" in ''|*[!0-9]*) zoom=100 ;; esac
+    [ "$zoom" -lt 100 ] && zoom=100
+    [ "$zoom" -gt 400 ] && zoom=400
+    case "$pan_x" in ''|*[!0-9-]* ) pan_x=0 ;; esac
+    case "$pan_y" in ''|*[!0-9-]* ) pan_y=0 ;; esac
+    [ "$pan_x" -lt -100 ] && pan_x=-100
+    [ "$pan_x" -gt 100 ] && pan_x=100
+    [ "$pan_y" -lt -100 ] && pan_y=-100
+    [ "$pan_y" -gt 100 ] && pan_y=100
+
     mkdir -p "$SAPHIRE_DIR"
     cat > "$RELAY_CONF" <<EOF
 # Saphire / Opal C1 relay stream settings
 # Managed by saphire-helper — edit via the Saphire app.
-# 1080p@30 is recommended for Google Meet / Zoom.
+#
+# Sensor is always captured at 4K. RELAY_WIDTH/HEIGHT are the *virtual camera
+# output* size apps see (Meet/Zoom). 1080p@30 is recommended for calls.
+# Framing: zoom 100–400 (%), pan -100…100 — crop inside the 4K frame, then scale out.
 RELAY_WIDTH=${w}
 RELAY_HEIGHT=${h}
 RELAY_FPS=${fps}
+RELAY_ZOOM=${zoom}
+RELAY_PAN_X=${pan_x}
+RELAY_PAN_Y=${pan_y}
 EOF
     chmod 644 "$RELAY_CONF"
 }
@@ -65,7 +95,7 @@ read_conf_var() {
 }
 
 is_installed() {
-    [ -f "$RELAY_SCRIPT" ] && [ -f "$SYSTEMD_SERVICE" ]
+    [ -f "$RELAY_SCRIPT" ] && [ -f "$SYSTEMD_SERVICE" ] && [ -x "$CAPTURE_BIN" ]
 }
 
 service_active() {
@@ -87,13 +117,16 @@ cmd_status() {
     camera_present && cam=true
     virtual_present && vdev=true
 
-    local w h fps
+    local w h fps zoom pan_x pan_y
     w=$(read_conf_var RELAY_WIDTH 1920)
     h=$(read_conf_var RELAY_HEIGHT 1080)
     fps=$(read_conf_var RELAY_FPS 30)
+    zoom=$(read_conf_var RELAY_ZOOM 100)
+    pan_x=$(read_conf_var RELAY_PAN_X 0)
+    pan_y=$(read_conf_var RELAY_PAN_Y 0)
 
-    printf '{"installed":%s,"active":%s,"camera_present":%s,"virtual_present":%s,"width":%s,"height":%s,"fps":%s,"virtual_device":"/dev/video%s"}\n' \
-        "$installed" "$active" "$cam" "$vdev" "$w" "$h" "$fps" "$VDEV_NUM"
+    printf '{"installed":%s,"active":%s,"camera_present":%s,"virtual_present":%s,"width":%s,"height":%s,"fps":%s,"virtual_device":"/dev/video%s","zoom":%s,"pan_x":%s,"pan_y":%s}\n' \
+        "$installed" "$active" "$cam" "$vdev" "$w" "$h" "$fps" "$VDEV_NUM" "$zoom" "$pan_x" "$pan_y"
 }
 
 install_v4l2loopback_pkg() {
@@ -108,19 +141,67 @@ install_v4l2loopback_pkg() {
 }
 
 # ---------------------------------------------------------------------------
-# Loopback module — exclusive_caps=0 so PipeWire advertises CAPTURE (Meet).
-# exclusive_caps=1 makes many PW builds see only OUTPUT → no camera in Meet.
+# Loopback module — single device for the Opal relay:
+#   /dev/video10 “Saphire”  — producer (this service); apps read it
+# exclusive_caps=0 so Meet/preview can CAPTURE while the relay writes.
 # ---------------------------------------------------------------------------
-loopback_modprobe_args() {
-    echo "devices=1 video_nr=${VDEV_NUM} card_label=Saphire exclusive_caps=0 max_buffers=8 max_width=${VDEV_MAX_W} max_height=${VDEV_MAX_H}"
+modprobe_loopback() {
+    modprobe v4l2loopback \
+        devices=${LOOPBACK_DEVICES} \
+        video_nr=${VDEV_NUM} \
+        card_label="${VDEV_LABEL}" \
+        exclusive_caps=0 \
+        max_buffers=32 \
+        max_width=${VDEV_MAX_W} \
+        max_height=${VDEV_MAX_H}
 }
 
 write_modprobe_conf() {
     cat > "$MODPROBE_CONF" << EOF
-# v4l2loopback for Opal C1 virtual camera relay (Saphire)
-# exclusive_caps=0: required so PipeWire/Meet see CAPTURE on the virtual device
-options v4l2loopback devices=1 video_nr=${VDEV_NUM} card_label="Saphire" exclusive_caps=0 max_buffers=32 max_width=${VDEV_MAX_W} max_height=${VDEV_MAX_H}
+# v4l2loopback for Saphire (Opal C1 relay)
+# video${VDEV_NUM}=${VDEV_LABEL} (Opal relay for Meet/Zoom/preview)
+# exclusive_caps=0: CAPTURE must stay visible for browsers while the relay writes
+options v4l2loopback devices=${LOOPBACK_DEVICES} video_nr=${VDEV_NUM} card_label=${VDEV_LABEL} exclusive_caps=0 max_buffers=32 max_width=${VDEV_MAX_W} max_height=${VDEV_MAX_H}
 EOF
+}
+
+# Stop only our GStreamer producer — never fuser -k the virtual device by
+# default. fuser -k on /dev/video10 kills *every* process holding it, including
+# Firefox/Chrome tabs using Saphire as a camera (user reports: stop closes Firefox).
+stop_relay_producer() {
+    systemctl stop "$SERVICE_NAME" 2>/dev/null || true
+    # If a stray bridge still holds either endpoint, kill only its producers.
+    pkill -f "v4l2sink device=/dev/video${VDEV_NUM}" 2>/dev/null || true
+    pkill -f "gst-launch-1.0.*device=/dev/video${VDEV_NUM}" 2>/dev/null || true
+    pkill -x saphire-capture 2>/dev/null || true
+    sleep 0.2
+}
+
+# Last-resort free for module reload (rmmod). Prefer producer-only kill first.
+free_loopback_nodes() {
+    stop_relay_producer
+    local node holders busy=0
+    # A module reload replaces every v4l2loopback node. Never terminate apps
+    # holding those nodes; report them so the user can close camera sessions.
+    for node in /dev/video*; do
+        [ -c "$node" ] || continue
+        if v4l2-ctl -d "$node" --info 2>/dev/null \
+            | grep -q 'Driver name.*v4l2 loopback'; then
+            holders=$(fuser "$node" 2>/dev/null || true)
+            if [ -n "${holders// /}" ]; then
+                echo "error: $node is still in use (PIDs:${holders})" >&2
+                busy=1
+            fi
+        fi
+    done
+    [ "$busy" -eq 0 ]
+}
+
+ensure_loopback_permissions() {
+    if [ -c "/dev/video${VDEV_NUM}" ]; then
+        chgrp video "/dev/video${VDEV_NUM}" 2>/dev/null || true
+        chmod 0660 "/dev/video${VDEV_NUM}" 2>/dev/null || true
+    fi
 }
 
 ensure_loopback() {
@@ -129,14 +210,14 @@ ensure_loopback() {
     if ! lsmod | grep -q '^v4l2loopback'; then
         need_reload=1
     else
-        # First exclusive_caps flag must be N (0). Y breaks Meet/PipeWire.
-        local ec
-        ec=$(cat /sys/module/v4l2loopback/parameters/exclusive_caps 2>/dev/null | cut -d, -f1 || echo "?")
-        if [ "$ec" = "Y" ]; then
-            echo "Reloading v4l2loopback (exclusive_caps was on — hides cam from Meet)…"
+        if [ ! -c "/dev/video${VDEV_NUM}" ]; then
             need_reload=1
         fi
-        if [ ! -c "/dev/video${VDEV_NUM}" ]; then
+        # exclusive_caps=1 broke CAPTURE for Meet/preview on some kernels — force 0
+        local ec
+        ec=$(cat /sys/module/v4l2loopback/parameters/exclusive_caps 2>/dev/null | cut -d, -f1 || echo "?")
+        if [ "$ec" = "Y" ] || [ "$ec" = "1" ]; then
+            echo "Reloading v4l2loopback (exclusive_caps=0 so browsers can capture Saphire)…"
             need_reload=1
         fi
         # Rename upgrade path: old installs used “Opal C1 (Virtual)”
@@ -152,17 +233,12 @@ ensure_loopback() {
 
     if [ "$need_reload" -eq 1 ]; then
         systemctl stop "$SERVICE_NAME" 2>/dev/null || true
-        # Free any openers so rmmod succeeds
-        if [ -c "/dev/video${VDEV_NUM}" ]; then
-            fuser -k "/dev/video${VDEV_NUM}" 2>/dev/null || true
-            sleep 0.3
-        fi
-        rmmod v4l2loopback 2>/dev/null || true
+        free_loopback_nodes \
+            || die "Close apps using virtual cameras, then try again."
+        rmmod v4l2loopback 2>/dev/null \
+            || die "Could not unload v4l2loopback; close virtual-camera apps and try again."
         sleep 0.3
-        # shellcheck disable=SC2046
-        if ! modprobe v4l2loopback devices=1 video_nr=${VDEV_NUM} \
-            card_label="Saphire" exclusive_caps=0 max_buffers=32 \
-            max_width=${VDEV_MAX_W} max_height=${VDEV_MAX_H}; then
+        if ! modprobe_loopback; then
             die "Failed to load v4l2loopback (Secure Boot?). Sign the module then reboot."
         fi
         sleep 0.5
@@ -173,8 +249,7 @@ ensure_loopback() {
     fi
 
     # User-accessible virtual camera (Meet/Chrome via PipeWire)
-    chgrp video "/dev/video${VDEV_NUM}" 2>/dev/null || true
-    chmod 0660 "/dev/video${VDEV_NUM}" 2>/dev/null || true
+    ensure_loopback_permissions
 }
 
 write_udev_rules() {
@@ -190,7 +265,7 @@ ACTION=="add|change", SUBSYSTEM=="video4linux", ATTRS{idVendor}=="03e7", ATTRS{i
   ENV{ID_V4L_PRODUCT}="Opal C1 (Saphire-hidden)", \
   ENV{ACP_IGNORE}="1"
 
-# 3) Virtual loopback should be available to the session (video group + uaccess)
+# 3) Saphire virtual cam available to the session (video group + uaccess)
 ACTION=="add|change", SUBSYSTEM=="video4linux", KERNEL=="video10", \
   MODE="0660", GROUP="video", TAG+="uaccess"
 EOF
@@ -201,10 +276,10 @@ EOF
 
 # Strip lingering ACLs on physical Opal nodes (uaccess may have added them earlier)
 lock_physical_opal_nodes() {
-    local node sysdev
+    local node
     while read -r node; do
         [ -n "$node" ] || continue
-        # Never lock the virtual device
+        # Never lock the Saphire virtual loopback
         [ "$node" = "/dev/video${VDEV_NUM}" ] && continue
         if [ -e "$node" ]; then
             setfacl -b "$node" 2>/dev/null || true
@@ -214,7 +289,7 @@ lock_physical_opal_nodes() {
     done < <(
         v4l2-ctl --list-devices 2>/dev/null | awk '
             BEGIN { RS=""; IGNORECASE=1 }
-            /Opal C1/ && !/Virtual/ && !/v4l2loopback/ { print }
+            /Opal C1/ && !/Virtual/ && !/v4l2loopback/ && !/Saphire/ { print }
         ' | grep -oE '/dev/video[0-9]+' || true
     )
 }
@@ -273,7 +348,7 @@ refresh_user_pipewire() {
                 systemctl --user restart wireplumber.service 2>/dev/null || true
         fi
     done
-    # Also poke udev so uaccess/ACLs refresh on video10
+    # Also poke udev so uaccess/ACLs refresh on the Saphire loopback
     if [ -e "/sys/class/video4linux/video${VDEV_NUM}" ]; then
         udevadm trigger -c change "/sys/class/video4linux/video${VDEV_NUM}" 2>/dev/null || true
     fi
@@ -293,9 +368,17 @@ OPAL_PRODUCT="f63d"
 VDEV_NUM=10
 VDEV_MAX_W=3840
 VDEV_MAX_H=2160
+CAPTURE_BIN="/usr/local/lib/saphire/saphire-capture"
 RELAY_WIDTH=1920
 RELAY_HEIGHT=1080
 RELAY_FPS=30
+RELAY_ZOOM=100
+RELAY_PAN_X=0
+RELAY_PAN_Y=0
+# Keep the sensor open at its native 4K NV12 mode. Framing happens inside this
+# image, then videoscale produces the configured virtual-camera output size.
+SRC_CAP_W=3840
+SRC_CAP_H=2160
 MAX_RETRIES=10
 RETRY_DELAY=2
 CONF="/etc/saphire/relay.conf"
@@ -308,21 +391,100 @@ fi
 case "${RELAY_WIDTH}" in 3840|2560|1920|1280) ;; *) RELAY_WIDTH=1920 ;; esac
 case "${RELAY_HEIGHT}" in 2160|1440|1080|720) ;; *) RELAY_HEIGHT=1080 ;; esac
 case "${RELAY_FPS}" in 30|15|10) ;; *) RELAY_FPS=30 ;; esac
+# Zoom 100–400 (%), pan -100…100
+case "${RELAY_ZOOM}" in ''|*[!0-9]*) RELAY_ZOOM=100 ;; esac
+[ "${RELAY_ZOOM}" -lt 100 ] && RELAY_ZOOM=100
+[ "${RELAY_ZOOM}" -gt 400 ] && RELAY_ZOOM=400
+case "${RELAY_PAN_X}" in ''|*[!0-9-]* ) RELAY_PAN_X=0 ;; esac
+case "${RELAY_PAN_Y}" in ''|*[!0-9-]* ) RELAY_PAN_Y=0 ;; esac
+[ "${RELAY_PAN_X}" -lt -100 ] && RELAY_PAN_X=-100
+[ "${RELAY_PAN_X}" -gt 100 ] && RELAY_PAN_X=100
+[ "${RELAY_PAN_Y}" -lt -100 ] && RELAY_PAN_Y=-100
+[ "${RELAY_PAN_Y}" -gt 100 ] && RELAY_PAN_Y=100
 
 log() { echo "$(date '+%Y-%m-%d %H:%M:%S') [opal-c1-relay] $1"; }
 
+# Compute videocrop pixels for zoom/pan over a 4K capture → output frame.
+# Prints: LEFT RIGHT TOP BOTTOM
+compute_crop_margins() {
+    awk -v sw="$SRC_CAP_W" -v sh="$SRC_CAP_H" \
+        -v ow="$RELAY_WIDTH" -v oh="$RELAY_HEIGHT" \
+        -v zoom="$RELAY_ZOOM" -v px="$RELAY_PAN_X" -v py="$RELAY_PAN_Y" 'BEGIN {
+        z = zoom / 100.0
+        if (z < 1.0) z = 1.0
+        if (z > 4.0) z = 4.0
+        cw = sw / z
+        ch = sh / z
+        out_ar = ow / oh
+        if (cw / ch > out_ar) cw = ch * out_ar
+        else ch = cw / out_ar
+        if (cw > sw) cw = sw
+        if (ch > sh) ch = sh
+        max_left = sw - cw
+        max_top  = sh - ch
+        if (max_left < 0) max_left = 0
+        if (max_top < 0) max_top = 0
+        pnx = px / 100.0
+        pny = py / 100.0
+        if (pnx < -1) pnx = -1
+        if (pnx > 1) pnx = 1
+        if (pny < -1) pny = -1
+        if (pny > 1) pny = 1
+        left = max_left / 2.0 + pnx * (max_left / 2.0)
+        top  = max_top  / 2.0 + pny * (max_top  / 2.0)
+        if (left < 0) left = 0
+        if (top < 0) top = 0
+        if (left > max_left) left = max_left
+        if (top > max_top) top = max_top
+        right  = sw - cw - left
+        bottom = sh - ch - top
+        if (right < 0) right = 0
+        if (bottom < 0) bottom = 0
+        # Snap to even pixels — NV12/YUY2 chroma requires even offsets and sizes
+        left = int(left+0.5); right = int(right+0.5)
+        top = int(top+0.5); bottom = int(bottom+0.5)
+        if (left % 2) { right++; left-- }
+        if (left < 0) { right += left; left = 0 }
+        if (right % 2) right--
+        if (top % 2) { bottom++; top-- }
+        if (top < 0) { bottom += top; top = 0 }
+        if (bottom % 2) bottom--
+        if (right < 0) right = 0
+        if (bottom < 0) bottom = 0
+        printf "%d %d %d %d\n", left, right, top, bottom
+    }'
+}
+
+is_loopback_dev() {
+    local d="$1"
+    [ "$d" = "/dev/video${VDEV_NUM}" ]
+}
+
+# True if node looks like a real pixel capture device (not UVC metadata).
+is_capture_node() {
+    local d="$1"
+    [ -c "$d" ] || return 1
+    local fmts
+    fmts=$(v4l2-ctl -d "$d" --list-formats 2>/dev/null || true)
+    echo "$fmts" | grep -qE "YUYV|YUY2|MJPG|Motion-JPEG|NV12|H264|RGB"
+}
+
 find_opal_video() {
-    # Never match “Saphire” / v4l2loopback.
-    local node="" block=""
+    # Never match Saphire / v4l2loopback nodes.
+    # Prefer a node that advertises real pixel formats (skip UVC metadata nodes).
+    local candidates=() node="" block="" d
+
     block=$(v4l2-ctl --list-devices 2>/dev/null | awk '
         BEGIN { RS=""; IGNORECASE=1 }
-        /Opal C1/ && !/Virtual/ && !/v4l2loopback/ { print; exit }
+        /Opal C1/ && !/Virtual/ && !/v4l2loopback/ && !/Saphire/ { print; exit }
     ' || true)
     if [ -n "$block" ]; then
-        node=$(echo "$block" | grep -oE '/dev/video[0-9]+' | head -1 | tr -d '[:space:]' || true)
+        while read -r d; do
+            [ -n "$d" ] && candidates+=("$d")
+        done < <(echo "$block" | grep -oE '/dev/video[0-9]+' || true)
     fi
-    if [ -z "${node:-}" ] || [ "$node" = "/dev/video${VDEV_NUM}" ]; then
-        node=""
+
+    if [ "${#candidates[@]}" -eq 0 ]; then
         for dev in /sys/bus/usb/devices/*/; do
             local v p n
             v=$(cat "$dev/idVendor" 2>/dev/null) || continue
@@ -330,15 +492,30 @@ find_opal_video() {
             if [ "$v" = "$OPAL_VENDOR" ] && [ "$p" = "$OPAL_PRODUCT" ]; then
                 for n in "$dev"/video4linux/video* "$dev"/*/video4linux/video*; do
                     [ -e "$n" ] || continue
-                    node="/dev/$(basename "$n")"
-                    break 2
+                    candidates+=("/dev/$(basename "$n")")
                 done
             fi
         done
     fi
-    if [ -n "${node:-}" ] && [ "$node" != "/dev/video${VDEV_NUM}" ] && [ -c "$node" ]; then
-        echo "$node"
-    fi
+
+    # First pass: capture-capable non-loopback nodes (lowest number first)
+    local sorted
+    sorted=$(printf '%s\n' "${candidates[@]:-}" | grep -E '^/dev/video[0-9]+$' | sort -V | uniq || true)
+    for d in $sorted; do
+        is_loopback_dev "$d" && continue
+        if is_capture_node "$d"; then
+            echo "$d"
+            return 0
+        fi
+    done
+    # Fallback: first non-loopback char device
+    for d in $sorted; do
+        is_loopback_dev "$d" && continue
+        if [ -c "$d" ]; then
+            echo "$d"
+            return 0
+        fi
+    done
 }
 
 ensure_power_on() {
@@ -358,38 +535,123 @@ start_relay() {
     local src_dev="$1"
     local dst_dev="/dev/video${VDEV_NUM}"
 
+    # Re-read framing each attempt so Apply can restart gst without a full unit rewrite.
+    if [ -f "$CONF" ]; then
+        # shellcheck disable=SC1090
+        source "$CONF" || true
+    fi
+    case "${RELAY_WIDTH}" in 3840|2560|1920|1280) ;; *) RELAY_WIDTH=1920 ;; esac
+    case "${RELAY_HEIGHT}" in 2160|1440|1080|720) ;; *) RELAY_HEIGHT=1080 ;; esac
+    case "${RELAY_FPS}" in 30|15|10) ;; *) RELAY_FPS=30 ;; esac
+    case "${RELAY_ZOOM}" in ''|*[!0-9]*) RELAY_ZOOM=100 ;; esac
+    [ "${RELAY_ZOOM}" -lt 100 ] && RELAY_ZOOM=100
+    [ "${RELAY_ZOOM}" -gt 400 ] && RELAY_ZOOM=400
+    case "${RELAY_PAN_X}" in ''|*[!0-9-]* ) RELAY_PAN_X=0 ;; esac
+    case "${RELAY_PAN_Y}" in ''|*[!0-9-]* ) RELAY_PAN_Y=0 ;; esac
+    [ "${RELAY_PAN_X}" -lt -100 ] && RELAY_PAN_X=-100
+    [ "${RELAY_PAN_X}" -gt 100 ] && RELAY_PAN_X=100
+    [ "${RELAY_PAN_Y}" -lt -100 ] && RELAY_PAN_Y=-100
+    [ "${RELAY_PAN_Y}" -gt 100 ] && RELAY_PAN_Y=100
+
     if [ ! -c "$dst_dev" ]; then
-        log "Virtual device $dst_dev not found, loading v4l2loopback..."
+        log "Saphire loopback missing, loading v4l2loopback..."
         modprobe v4l2loopback devices=1 video_nr=${VDEV_NUM} \
             card_label="Saphire" exclusive_caps=0 max_buffers=32 \
-            max_width=${VDEV_MAX_W} max_height=${VDEV_MAX_H}
+            max_width=${VDEV_MAX_W} max_height=${VDEV_MAX_H} || true
         sleep 1
     fi
+    if [ ! -c "$dst_dev" ]; then
+        log "error: $dst_dev still missing after modprobe"
+        return 1
+    fi
 
-    # Prefer a clean exclusive open of the sensor
     chmod 0600 "$src_dev" 2>/dev/null || true
 
-    log "Starting relay: $src_dev → $dst_dev at ${RELAY_WIDTH}x${RELAY_HEIGHT}@${RELAY_FPS}"
+    local fr="${RELAY_FPS}"
+    [ "${RELAY_FPS}" -ge 30 ] 2>/dev/null && fr=30
 
-    # IMPORTANT: do NOT force NV12 caps on v4l2src — that wedges the Opal C1 UVC
-    # stream (pipeline PLAYING but 0% CPU / no frames). Let videoconvert
-    # negotiate from the sensor, then emit YUY2 for v4l2loopback + browsers.
-    if [ "${RELAY_FPS}" -lt 30 ] 2>/dev/null; then
-        gst-launch-1.0 -e \
-            v4l2src device="$src_dev" do-timestamp=true \
-            ! videoconvert n-threads=2 \
-            ! videorate drop-only=true \
-            ! "video/x-raw,format=YUY2,width=${RELAY_WIDTH},height=${RELAY_HEIGHT},framerate=${RELAY_FPS}/1" \
-            ! queue max-size-buffers=4 leaky=downstream \
-            ! v4l2sink device="$dst_dev" sync=false qos=false
-    else
-        gst-launch-1.0 -e \
-            v4l2src device="$src_dev" do-timestamp=true \
-            ! videoconvert n-threads=2 \
-            ! "video/x-raw,format=YUY2,width=${RELAY_WIDTH},height=${RELAY_HEIGHT},framerate=30/1" \
-            ! queue max-size-buffers=4 leaky=downstream \
-            ! v4l2sink device="$dst_dev" sync=false qos=false
+    local L R T B
+    read -r L R T B <<< "$(compute_crop_margins)"
+
+    log "Starting relay: 4K NV12 → ${RELAY_WIDTH}x${RELAY_HEIGHT}@${fr} (zoom=${RELAY_ZOOM}% pan=${RELAY_PAN_X},${RELAY_PAN_Y} crop LRTB=${L},${R},${T},${B}) $src_dev → $dst_dev"
+
+    # v4l2loopback 0.12 blocks its writer until a capture client negotiates a
+    # format. Fix the output directly (without a temporary writer) so the relay
+    # keeps consuming 4K frames while Meet/Zoom/preview is closed.
+    v4l2-ctl -d "$dst_dev" -c keep_format=0,sustain_framerate=0 2>/dev/null || true
+    v4l2-ctl -d "$dst_dev" \
+        --set-fmt-video-out="width=${RELAY_WIDTH},height=${RELAY_HEIGHT},pixelformat=YUYV" \
+        || {
+            log "error: could not set loopback output format"
+            return 1
+        }
+    v4l2-ctl -d "$dst_dev" -c keep_format=1,sustain_framerate=1 2>/dev/null || true
+
+    local crop_el=""
+    if [ "$L" -ne 0 ] || [ "$R" -ne 0 ] || [ "$T" -ne 0 ] || [ "$B" -ne 0 ]; then
+        crop_el="! videocrop left=${L} right=${R} top=${T} bottom=${B}"
     fi
+
+    # The Opal only delivers 4K reliably with one V4L2 mmap buffer. GStreamer's
+    # v4l2src allocates a larger pool and leaves the camera in PLAYING without
+    # frames, so use the one-buffer capture bridge and parse its NV12 stream.
+    # Force write I/O on v4l2loopback: GStreamer's automatic mmap mode corrupts
+    # its output buffer pool and stops the pipeline after the first few frames.
+    # Conversion belongs after videoscale; putting it before the YUY2 caps makes
+    # videoscale negotiate YUY2 itself and fail to link on common builds.
+    # shellcheck disable=SC2086
+    (
+        set -o pipefail
+        "$CAPTURE_BIN" "$src_dev" \
+        | gst-launch-1.0 --gst-disable-segtrap \
+            fdsrc fd=0 blocksize=12441600 \
+            ! rawvideoparse format=nv12 width=${SRC_CAP_W} height=${SRC_CAP_H} framerate=30/1 \
+            ${crop_el} \
+            ! videoscale \
+            ! videoconvert \
+            ! videorate drop-only=true \
+            ! "video/x-raw,format=YUY2,width=${RELAY_WIDTH},height=${RELAY_HEIGHT},framerate=${fr}/1" \
+            ! queue max-size-buffers=4 leaky=downstream \
+            ! v4l2sink device="$dst_dev" io-mode=rw sync=false
+    ) &
+    local relay_pid=$!
+
+    # Keep one process holding the physical camera for the entire service
+    # lifetime. Opening the loopback from a health probe caused false stalls,
+    # then killed this producer and turned the camera off every ~16 seconds.
+    sleep 2
+    if ! kill -0 "$relay_pid" 2>/dev/null; then
+        wait "$relay_pid" 2>/dev/null || true
+        log "capture bridge exited during startup (pid $relay_pid)"
+        return 1
+    fi
+    log "Relay process live on $dst_dev (bridge pid $relay_pid)"
+    wait "$relay_pid" 2>/dev/null || true
+    return 1
+}
+
+# Soft USB re-auth when the sensor wedges (LED blip / no frames).
+usb_reset_opal_local() {
+    for dev in /sys/bus/usb/devices/*/; do
+        local v p
+        v=$(cat "$dev/idVendor" 2>/dev/null) || continue
+        p=$(cat "$dev/idProduct" 2>/dev/null) || continue
+        if [ "$v" = "$OPAL_VENDOR" ] && [ "$p" = "$OPAL_PRODUCT" ]; then
+            if [ -f "${dev}authorized" ]; then
+                log "USB reset Opal at $dev"
+                echo 0 > "${dev}authorized" 2>/dev/null || true
+                sleep 1
+                echo 1 > "${dev}authorized" 2>/dev/null || true
+            fi
+        fi
+    done
+    local i
+    for i in $(seq 1 20); do
+        SRC=$(find_opal_video)
+        [ -n "$SRC" ] && return 0
+        sleep 0.5
+    done
+    return 1
 }
 
 log "Starting Opal C1 relay service (${RELAY_WIDTH}x${RELAY_HEIGHT}@${RELAY_FPS})"
@@ -405,17 +667,25 @@ while true; do
     fi
 
     log "Found Opal C1 at $SRC"
-    sleep 1
+    sleep 3
 
     attempt=0
     while [ $attempt -lt $MAX_RETRIES ]; do
         attempt=$((attempt + 1))
         log "Relay attempt $attempt/$MAX_RETRIES"
         ensure_power_on
-        if start_relay "$SRC"; then
-            break
+        # Any failed bulk stream can leave stale endpoint state. Reset before
+        # every reopen; retrying the same node without this only wedges again.
+        if [ "$attempt" -gt 1 ]; then
+            usb_reset_opal_local || true
+            ensure_power_on
+            sleep 3
+            SRC=$(find_opal_video)
+            [ -z "$SRC" ] && break
         fi
-        log "Relay failed (attempt $attempt), retrying in ${RETRY_DELAY}s..."
+        # start_relay blocks while the pipeline is healthy; returns when it dies.
+        start_relay "$SRC" || true
+        log "Relay stopped (attempt $attempt), retrying in ${RETRY_DELAY}s..."
         sleep "$RETRY_DELAY"
         SRC=$(find_opal_video)
         if [ -z "$SRC" ]; then
@@ -424,7 +694,8 @@ while true; do
         fi
     done
 
-    log "Relay stopped, restarting in 3s..."
+    log "Exhausted retries — USB reset and backoff..."
+    usb_reset_opal_local || true
     sleep 3
 done
 RELAY_EOF
@@ -450,10 +721,10 @@ StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=opal-c1-relay
 
-# Headroom for NV12→YUY2 convert
-CPUQuota=100%
+# 4K NV12→YUY2 convert needs more than one core on some machines
+CPUQuota=300%
 MemoryMax=2G
-Nice=5
+Nice=0
 
 SupplementaryGroups=video
 
@@ -503,19 +774,9 @@ usb_reset_opal() {
     return 1
 }
 
-# True if the virtual device is delivering frames (authoritative check).
-# Do NOT use gst %CPU — young processes look busy during setup then wedge.
-virtual_delivering_frames() {
-    [ -c "/dev/video${VDEV_NUM}" ] || return 1
-    # Capture a few frames; success prints '<' characters to stdout
-    local out
-    out=$(timeout 3 v4l2-ctl -d "/dev/video${VDEV_NUM}" \
-        --stream-mmap=3 --stream-count=5 --stream-to=/dev/null 2>&1 || true)
-    echo "$out" | grep -q '<'
-}
-
 # Kill browsers/apps holding the physical Opal so the relay can open it.
 # Does NOT kill our own relay unit processes.
+# Does NOT touch /dev/video10 (Saphire) — browsers holding the virtual cam stay up.
 release_opal_video() {
     local node
     while read -r node; do
@@ -526,15 +787,11 @@ release_opal_video() {
     done < <(
         v4l2-ctl --list-devices 2>/dev/null | awk '
             BEGIN { RS=""; IGNORECASE=1 }
-            /Opal C1/ && !/Virtual/ && !/v4l2loopback/ { print }
+            /Opal C1/ && !/Virtual/ && !/v4l2loopback/ && !/Saphire/ { print }
         ' | grep -oE '/dev/video[0-9]+' || true
     )
-    if [ -c "/dev/video${VDEV_NUM}" ]; then
-        # Free virtual sink only if relay is not supposed to be running
-        if ! service_active; then
-            fuser -k "/dev/video${VDEV_NUM}" 2>/dev/null || true
-        fi
-    fi
+    # Do NOT fuser -k /dev/video10 here — that kills Meet/Firefox using Saphire.
+    # systemctl / stop_relay_producer handles our writer only.
     sleep 0.5
 }
 
@@ -545,7 +802,7 @@ wait_for_opal_video() {
         src=$(
             v4l2-ctl --list-devices 2>/dev/null | awk '
                 BEGIN { RS=""; IGNORECASE=1 }
-                /Opal C1/ && !/Virtual/ && !/v4l2loopback/ { print; exit }
+                /Opal C1/ && !/Virtual/ && !/v4l2loopback/ && !/Saphire/ { print; exit }
             ' | grep -oE '/dev/video[0-9]+' | head -1 || true
         )
         if [ -z "${src:-}" ] || [ "$src" = "/dev/video${VDEV_NUM}" ]; then
@@ -572,23 +829,17 @@ wait_for_opal_video() {
     return 1
 }
 
-# True if the virtual device has a capture format / active writer
-virtual_is_streaming() {
-    [ -c "/dev/video${VDEV_NUM}" ] || return 1
-    # Producer process from our unit
-    systemctl status "$SERVICE_NAME" --no-pager 2>/dev/null | grep -q gst-launch || return 1
-    # Capture side should list at least one format once frames flow
-    local formats
-    formats=$(v4l2-ctl -d "/dev/video${VDEV_NUM}" --list-formats 2>/dev/null || true)
-    echo "$formats" | grep -q "YUYV\|YUY2\|NV12\|MJPG\|RGB" && return 0
-    # Fallback: output format set (writer has configured the device)
-    v4l2-ctl -d "/dev/video${VDEV_NUM}" --all 2>/dev/null | grep -q "Format Video Output" || return 1
-    v4l2-ctl -d "/dev/video${VDEV_NUM}" --all 2>/dev/null | grep -A2 "Format Video Output" | grep -q "Width/Height" 
+relay_process_running() {
+    service_active || return 1
+    systemctl status "$SERVICE_NAME" --no-pager 2>/dev/null \
+        | grep -q 'gst-launch-1.0'
 }
 
 cmd_install() {
     require_root
 
+    [ -x "$CAPTURE_BIN" ] \
+        || die "saphire-capture is missing; reinstall Saphire with scripts/install.sh"
     if ! camera_present; then
         die "Opal C1 not detected (USB ${OPAL_VENDOR}:${OPAL_PRODUCT}). Connect it and try again."
     fi
@@ -633,12 +884,18 @@ EOF
 
     # Free any browser hold on the physical cam, then start
     release_opal_video
+    usb_reset_opal || die "Opal C1 did not return after USB reset"
+    ensure_opal_power
+    lock_physical_opal_nodes
+    wait_for_opal_video >/dev/null || die "Opal C1 video device did not reappear after USB reset"
+    sleep 2
     systemctl restart "$SERVICE_NAME"
     sleep 3
     refresh_user_pipewire
 
-    echo "Install complete. Virtual camera: /dev/video${VDEV_NUM} (Saphire)"
-    echo "In Google Meet pick “Saphire” — not the raw Opal device."
+    echo "Install complete."
+    echo "  Saphire virtual camera: /dev/video${VDEV_NUM}  (${VDEV_LABEL})"
+    echo "In Meet/Zoom pick “Saphire” — never the raw Opal device."
     cmd_status
 }
 
@@ -726,22 +983,23 @@ cmd_start() {
         camera_present || die "Opal C1 not detected on USB (${OPAL_VENDOR}:${OPAL_PRODUCT})"
     fi
 
-    # Soft USB reset every start — Opal C1 wedges after hard pipeline stops.
-    echo "Resetting Opal USB for a clean open…"
+    # This bulk UVC device can retain stale endpoint state after STREAMOFF.
+    # Re-authorize once before every intentional reopen (start or Apply).
     usb_reset_opal || die "Opal C1 did not return after USB reset"
     ensure_opal_power
     lock_physical_opal_nodes
     wait_for_opal_video >/dev/null || die "Opal C1 video device did not reappear after USB reset"
+    sleep 3
 
     systemctl enable "$SERVICE_NAME" 2>/dev/null || true
     systemctl start "$SERVICE_NAME"
 
-    # Wait until frames actually flow into the virtual device.
+    # Wait for the persistent producer process. Do not open /dev/video10 here:
+    # probing it as another capture client caused false loopback stalls.
     local i ok=0
-    for i in $(seq 1 12); do
+    for i in $(seq 1 20); do
         sleep 1
-        service_active || continue
-        if virtual_delivering_frames; then
+        if relay_process_running; then
             ok=1
             break
         fi
@@ -755,20 +1013,18 @@ cmd_start() {
     sleep 1
 
     if [ "$ok" -eq 1 ]; then
-        echo "Relay streaming to /dev/video${VDEV_NUM} (Saphire)."
+        echo "Relay producer is running on /dev/video${VDEV_NUM} (Saphire)."
     else
-        echo "warning: service is up but stream not confirmed yet — check journalctl -u $SERVICE_NAME" >&2
+        echo "warning: service is up but its producer has not started — check journalctl -u $SERVICE_NAME" >&2
     fi
     cmd_status
 }
 
 cmd_stop() {
     require_root
-    systemctl stop "$SERVICE_NAME" 2>/dev/null || true
-    # Free virtual + leave physical locked (still mode 0600)
-    if [ -c "/dev/video${VDEV_NUM}" ]; then
-        fuser -k "/dev/video${VDEV_NUM}" 2>/dev/null || true
-    fi
+    # Stop producer only. Never fuser -k /dev/video10 — browsers holding Saphire
+    # as a capture device would be killed (Firefox closes entirely).
+    stop_relay_producer
     ensure_opal_power
     sleep 0.5
     cmd_status
@@ -785,7 +1041,8 @@ cmd_restart() {
 cmd_set_mode() {
     require_root
     local w="${1:-}" h="${2:-}" fps="${3:-}"
-    [ -n "$w" ] && [ -n "$h" ] && [ -n "$fps" ] || die "usage: set-mode WIDTH HEIGHT FPS"
+    local zoom="${4:-}" pan_x="${5:-}" pan_y="${6:-}"
+    [ -n "$w" ] && [ -n "$h" ] && [ -n "$fps" ] || die "usage: set-mode WIDTH HEIGHT FPS [ZOOM] [PAN_X] [PAN_Y]"
 
     case "$w" in 3840|2560|1920|1280) ;; *) die "unsupported width: $w" ;; esac
     case "$h" in 2160|1440|1080|720) ;; *) die "unsupported height: $h" ;; esac
@@ -797,24 +1054,44 @@ cmd_set_mode() {
 
     is_installed || die "fix not installed; run install first"
 
-    write_conf "$w" "$h" "$fps"
+    # Empty framing args → write_conf preserves existing values
+    write_conf "$w" "$h" "$fps" "$zoom" "$pan_x" "$pan_y"
     write_relay_script
     systemctl daemon-reload
 
-    # Apply by doing a full start (releases holders, verifies stream)
+    # Apply immediately when running, but preserve the off state when saving.
+    local was_active=0
     if service_active; then
-        systemctl stop "$SERVICE_NAME" 2>/dev/null || true
+        was_active=1
+        stop_relay_producer
         sleep 0.5
     fi
-    # Re-enter start without re-writing conf defaults
-    release_opal_video
-    lock_physical_opal_nodes
-    ensure_opal_power
-    ensure_loopback
-    systemctl start "$SERVICE_NAME"
-    sleep 3
-    refresh_user_pipewire
-    echo "Mode set to ${w}x${h}@${fps}"
+    if [ "$was_active" -eq 1 ]; then
+        release_opal_video
+        usb_reset_opal || die "new framing was saved but Opal C1 did not return after USB reset"
+        lock_physical_opal_nodes
+        ensure_opal_power
+        wait_for_opal_video >/dev/null \
+            || die "new framing was saved but the Opal video device did not reappear"
+        sleep 2
+        ensure_loopback
+        systemctl start "$SERVICE_NAME"
+        local i
+        for i in $(seq 1 20); do
+            relay_process_running && break
+            sleep 0.5
+        done
+        relay_process_running || die "new framing was saved but relay producer failed to restart"
+        refresh_user_pipewire
+    fi
+    zoom=$(read_conf_var RELAY_ZOOM 100)
+    pan_x=$(read_conf_var RELAY_PAN_X 0)
+    pan_y=$(read_conf_var RELAY_PAN_Y 0)
+    if [ "$was_active" -eq 1 ]; then
+        echo "Mode applied: ${w}x${h}@${fps} zoom=${zoom}% pan=${pan_x},${pan_y}"
+    else
+        echo "Mode saved: ${w}x${h}@${fps} zoom=${zoom}% pan=${pan_x},${pan_y}"
+    fi
     cmd_status
 }
 

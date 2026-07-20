@@ -8,6 +8,7 @@ use crate::icons;
 use crate::ipc::Command;
 use crate::status::FixStatus;
 
+#[derive(Clone)]
 pub struct GemTray {
     pub status: FixStatus,
     pub cmd_tx: mpsc::UnboundedSender<Command>,

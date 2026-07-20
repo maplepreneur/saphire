@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result};
 use tokio::sync::{mpsc, oneshot};
-use zbus::{connection::Builder, interface, Connection, proxy};
+use zbus::{connection::Builder, interface, proxy, Connection};
 
 use crate::status::FixStatus;
 
@@ -32,6 +32,9 @@ pub enum Command {
         width: u32,
         height: u32,
         fps: u32,
+        zoom: i32,
+        pan_x: i32,
+        pan_y: i32,
         reply: oneshot::Sender<Result<FixStatus, String>>,
     },
     Install {
@@ -52,7 +55,22 @@ struct SaphireService {
     tx: mpsc::UnboundedSender<Command>,
 }
 
-fn status_tuple(s: &FixStatus) -> (bool, bool, bool, bool, u32, u32, u32, String) {
+/// D-Bus status payload (kept as a flat tuple for zbus).
+type StatusTuple = (
+    bool,   // installed
+    bool,   // active
+    bool,   // camera_present
+    bool,   // virtual_present
+    u32,    // width
+    u32,    // height
+    u32,    // fps
+    String, // virtual_device
+    i32,    // zoom
+    i32,    // pan_x
+    i32,    // pan_y
+);
+
+fn status_tuple(s: &FixStatus) -> StatusTuple {
     (
         s.installed,
         s.active,
@@ -62,36 +80,31 @@ fn status_tuple(s: &FixStatus) -> (bool, bool, bool, bool, u32, u32, u32, String
         s.height,
         s.fps,
         s.virtual_device.clone(),
+        s.zoom,
+        s.pan_x,
+        s.pan_y,
     )
 }
 
-fn status_from_tuple(
-    installed: bool,
-    active: bool,
-    camera_present: bool,
-    virtual_present: bool,
-    width: u32,
-    height: u32,
-    fps: u32,
-    virtual_device: String,
-) -> FixStatus {
+fn status_from_tuple(t: StatusTuple) -> FixStatus {
     FixStatus {
-        installed,
-        active,
-        camera_present,
-        virtual_present,
-        width,
-        height,
-        fps,
-        virtual_device,
+        installed: t.0,
+        active: t.1,
+        camera_present: t.2,
+        virtual_present: t.3,
+        width: t.4,
+        height: t.5,
+        fps: t.6,
+        virtual_device: t.7,
+        zoom: t.8,
+        pan_x: t.9,
+        pan_y: t.10,
     }
 }
 
 #[interface(name = "org.voxelnorth.Saphire1")]
 impl SaphireService {
-    async fn get_status(
-        &self,
-    ) -> zbus::fdo::Result<(bool, bool, bool, bool, u32, u32, u32, String)> {
+    async fn get_status(&self) -> zbus::fdo::Result<StatusTuple> {
         let (reply, rx) = oneshot::channel();
         self.tx
             .send(Command::GetStatus { reply })
@@ -102,7 +115,7 @@ impl SaphireService {
         Ok(status_tuple(&s))
     }
 
-    async fn start(&self) -> zbus::fdo::Result<(bool, bool, bool, bool, u32, u32, u32, String)> {
+    async fn start(&self) -> zbus::fdo::Result<StatusTuple> {
         let (reply, rx) = oneshot::channel();
         self.tx
             .send(Command::Start { reply })
@@ -114,7 +127,7 @@ impl SaphireService {
             .map_err(zbus::fdo::Error::Failed)
     }
 
-    async fn stop(&self) -> zbus::fdo::Result<(bool, bool, bool, bool, u32, u32, u32, String)> {
+    async fn stop(&self) -> zbus::fdo::Result<StatusTuple> {
         let (reply, rx) = oneshot::channel();
         self.tx
             .send(Command::Stop { reply })
@@ -126,7 +139,7 @@ impl SaphireService {
             .map_err(zbus::fdo::Error::Failed)
     }
 
-    async fn toggle(&self) -> zbus::fdo::Result<(bool, bool, bool, bool, u32, u32, u32, String)> {
+    async fn toggle(&self) -> zbus::fdo::Result<StatusTuple> {
         let (reply, rx) = oneshot::channel();
         self.tx
             .send(Command::Toggle { reply })
@@ -143,13 +156,19 @@ impl SaphireService {
         width: u32,
         height: u32,
         fps: u32,
-    ) -> zbus::fdo::Result<(bool, bool, bool, bool, u32, u32, u32, String)> {
+        zoom: i32,
+        pan_x: i32,
+        pan_y: i32,
+    ) -> zbus::fdo::Result<StatusTuple> {
         let (reply, rx) = oneshot::channel();
         self.tx
             .send(Command::SetMode {
                 width,
                 height,
                 fps,
+                zoom,
+                pan_x,
+                pan_y,
                 reply,
             })
             .map_err(|_| zbus::fdo::Error::Failed("daemon not accepting commands".into()))?;
@@ -160,7 +179,7 @@ impl SaphireService {
             .map_err(zbus::fdo::Error::Failed)
     }
 
-    async fn install(&self) -> zbus::fdo::Result<(bool, bool, bool, bool, u32, u32, u32, String)> {
+    async fn install(&self) -> zbus::fdo::Result<StatusTuple> {
         let (reply, rx) = oneshot::channel();
         self.tx
             .send(Command::Install { reply })
@@ -172,9 +191,7 @@ impl SaphireService {
             .map_err(zbus::fdo::Error::Failed)
     }
 
-    async fn uninstall(
-        &self,
-    ) -> zbus::fdo::Result<(bool, bool, bool, bool, u32, u32, u32, String)> {
+    async fn uninstall(&self) -> zbus::fdo::Result<StatusTuple> {
         let (reply, rx) = oneshot::channel();
         self.tx
             .send(Command::Uninstall { reply })
@@ -205,9 +222,7 @@ impl SaphireService {
     }
 }
 
-pub async fn connect_as_daemon(
-    tx: mpsc::UnboundedSender<Command>,
-) -> Result<Connection> {
+pub async fn connect_as_daemon(tx: mpsc::UnboundedSender<Command>) -> Result<Connection> {
     let conn = Builder::session()?
         .name(BUS_NAME)?
         .serve_at(OBJECT_PATH, SaphireService { tx })?
@@ -223,18 +238,21 @@ pub async fn connect_as_daemon(
     interface = "org.voxelnorth.Saphire1"
 )]
 trait Saphire1 {
-    async fn get_status(&self) -> zbus::Result<(bool, bool, bool, bool, u32, u32, u32, String)>;
-    async fn start(&self) -> zbus::Result<(bool, bool, bool, bool, u32, u32, u32, String)>;
-    async fn stop(&self) -> zbus::Result<(bool, bool, bool, bool, u32, u32, u32, String)>;
-    async fn toggle(&self) -> zbus::Result<(bool, bool, bool, bool, u32, u32, u32, String)>;
+    async fn get_status(&self) -> zbus::Result<StatusTuple>;
+    async fn start(&self) -> zbus::Result<StatusTuple>;
+    async fn stop(&self) -> zbus::Result<StatusTuple>;
+    async fn toggle(&self) -> zbus::Result<StatusTuple>;
     async fn set_mode(
         &self,
         width: u32,
         height: u32,
         fps: u32,
-    ) -> zbus::Result<(bool, bool, bool, bool, u32, u32, u32, String)>;
-    async fn install(&self) -> zbus::Result<(bool, bool, bool, bool, u32, u32, u32, String)>;
-    async fn uninstall(&self) -> zbus::Result<(bool, bool, bool, bool, u32, u32, u32, String)>;
+        zoom: i32,
+        pan_x: i32,
+        pan_y: i32,
+    ) -> zbus::Result<StatusTuple>;
+    async fn install(&self) -> zbus::Result<StatusTuple>;
+    async fn uninstall(&self) -> zbus::Result<StatusTuple>;
     async fn open_preferences(&self) -> zbus::Result<()>;
     async fn quit(&self) -> zbus::Result<()>;
 }
@@ -269,45 +287,47 @@ impl Client {
             std::mem::transmute(proxy)
         };
 
-        Ok(Self {
-            proxy,
-            _conn: conn,
-        })
+        Ok(Self { proxy, _conn: conn })
     }
 
     pub async fn get_status(&self) -> Result<FixStatus> {
-        let t = self.proxy.get_status().await?;
-        Ok(status_from_tuple(t.0, t.1, t.2, t.3, t.4, t.5, t.6, t.7))
+        Ok(status_from_tuple(self.proxy.get_status().await?))
     }
 
     pub async fn start(&self) -> Result<FixStatus> {
-        let t = self.proxy.start().await?;
-        Ok(status_from_tuple(t.0, t.1, t.2, t.3, t.4, t.5, t.6, t.7))
+        Ok(status_from_tuple(self.proxy.start().await?))
     }
 
     pub async fn stop(&self) -> Result<FixStatus> {
-        let t = self.proxy.stop().await?;
-        Ok(status_from_tuple(t.0, t.1, t.2, t.3, t.4, t.5, t.6, t.7))
+        Ok(status_from_tuple(self.proxy.stop().await?))
     }
 
     pub async fn toggle(&self) -> Result<FixStatus> {
-        let t = self.proxy.toggle().await?;
-        Ok(status_from_tuple(t.0, t.1, t.2, t.3, t.4, t.5, t.6, t.7))
+        Ok(status_from_tuple(self.proxy.toggle().await?))
     }
 
-    pub async fn set_mode(&self, width: u32, height: u32, fps: u32) -> Result<FixStatus> {
-        let t = self.proxy.set_mode(width, height, fps).await?;
-        Ok(status_from_tuple(t.0, t.1, t.2, t.3, t.4, t.5, t.6, t.7))
+    pub async fn set_mode(
+        &self,
+        width: u32,
+        height: u32,
+        fps: u32,
+        zoom: i32,
+        pan_x: i32,
+        pan_y: i32,
+    ) -> Result<FixStatus> {
+        Ok(status_from_tuple(
+            self.proxy
+                .set_mode(width, height, fps, zoom, pan_x, pan_y)
+                .await?,
+        ))
     }
 
     pub async fn install(&self) -> Result<FixStatus> {
-        let t = self.proxy.install().await?;
-        Ok(status_from_tuple(t.0, t.1, t.2, t.3, t.4, t.5, t.6, t.7))
+        Ok(status_from_tuple(self.proxy.install().await?))
     }
 
     pub async fn uninstall(&self) -> Result<FixStatus> {
-        let t = self.proxy.uninstall().await?;
-        Ok(status_from_tuple(t.0, t.1, t.2, t.3, t.4, t.5, t.6, t.7))
+        Ok(status_from_tuple(self.proxy.uninstall().await?))
     }
 
     pub async fn open_preferences(&self) -> Result<()> {
