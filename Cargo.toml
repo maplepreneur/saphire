@@ -17,6 +17,10 @@ path = "src/main.rs"
 name = "saphire-capture"
 path = "src/capture.rs"
 
+[[bin]]
+name = "saphire-call-bridge"
+path = "src/call_bridge.rs"
+
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }

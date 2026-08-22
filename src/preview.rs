@@ -8,7 +8,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Shared framing knobs (updated from the UI thread).
 #[derive(Clone)]
@@ -106,6 +106,10 @@ const PREVIEW_W: u32 = 640;
 const PREVIEW_H: u32 = 360;
 const SRC_W: f64 = 3840.0;
 const SRC_H: f64 = 2160.0;
+/// When the relay is down, v4l2src blocks forever waiting for a frame. That
+/// leaves gst-launch holding /dev/video10 open, which can lock the loopback
+/// to a wrong format (e.g. 640x480 BGR4) once keep_format is enabled.
+const PREVIEW_CAPTURE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Sensor crop window (left, top, width, height) in 4K pixel space — matches helper.
 fn sensor_window(
@@ -238,6 +242,7 @@ fn capture_loop(
         }
 
         // One-shot RGB frame via GStreamer (no extra Rust GStreamer deps).
+        // Hard-timeout the pipeline: a stuck v4l2src must not hold video10 open.
         let mut child = match Command::new("gst-launch-1.0")
             .args([
                 "-q",
@@ -265,17 +270,36 @@ fn capture_loop(
             }
         };
 
-        let mut rgb = Vec::new();
-        if let Some(mut out) = child.stdout.take() {
-            let _ = out.read_to_end(&mut rgb);
+        let stdout = child.stdout.take();
+        let reader = thread::spawn(move || {
+            let mut rgb = Vec::new();
+            if let Some(mut out) = stdout {
+                let _ = out.read_to_end(&mut rgb);
+            }
+            rgb
+        });
+
+        let deadline = Instant::now() + PREVIEW_CAPTURE_TIMEOUT;
+        loop {
+            if stop.load(Ordering::SeqCst) || Instant::now() >= deadline {
+                let _ = child.kill();
+                break;
+            }
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) => thread::sleep(Duration::from_millis(40)),
+                Err(_) => break,
+            }
         }
         let _ = child.wait();
+        let rgb = reader.join().unwrap_or_default();
 
         let need = (PREVIEW_W * PREVIEW_H * 3) as usize;
         if rgb.len() < need {
             thread::sleep(Duration::from_millis(300));
             continue;
         }
+        let mut rgb = rgb;
         rgb.truncate(need);
 
         let target = (

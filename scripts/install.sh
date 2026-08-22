@@ -10,6 +10,7 @@ ICON_DIR="$PREFIX/share/icons/hicolor"
 AUTOSTART_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/autostart"
 HELPER_DEST="/usr/local/lib/saphire/saphire-helper"
 CAPTURE_DEST="/usr/local/lib/saphire/saphire-capture"
+BRIDGE_DEST="/usr/local/lib/saphire/saphire-call-bridge"
 POLICY_DEST="/usr/share/polkit-1/actions/org.voxelnorth.saphire.policy"
 
 echo "==> Stopping any old instances"
@@ -32,6 +33,7 @@ echo "==> Installing privileged helper + polkit policy (sudo)"
 sudo mkdir -p /usr/local/lib/saphire
 sudo install -m 755 "$ROOT/resources/saphire-helper" "$HELPER_DEST"
 sudo install -m 755 "$ROOT/target/release/saphire-capture" "$CAPTURE_DEST"
+sudo install -m 755 "$ROOT/target/release/saphire-call-bridge" "$BRIDGE_DEST"
 sudo install -m 644 "$ROOT/resources/org.voxelnorth.saphire.policy" "$POLICY_DEST"
 
 echo "==> Installing icons (sapphire gem)"

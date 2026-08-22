@@ -6,7 +6,6 @@ use std::process::Command;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::config::resolution_label;
 use crate::helper;
 
 pub const SERVICE: &str = "opal-c1-relay.service";
@@ -47,8 +46,8 @@ impl Default for FixStatus {
             active: false,
             camera_present: false,
             virtual_present: false,
-            width: 1920,
-            height: 1080,
+            width: 3840,
+            height: 2160,
             fps: 30,
             virtual_device: VIRTUAL_DEV.into(),
             zoom: 100,
@@ -63,16 +62,8 @@ impl FixStatus {
         if !self.installed {
             return "Not installed".into();
         }
-        let res = resolution_label(self.width, self.height);
         let state = if self.active { "on" } else { "off" };
-        if self.zoom != 100 || self.pan_x != 0 || self.pan_y != 0 {
-            format!(
-                "4K→{res} · {} fps · zoom {}% · {state}",
-                self.fps, self.zoom
-            )
-        } else {
-            format!("4K→{res} · {} fps · {state}", self.fps)
-        }
+        format!("raw 4K · OBS input · {state}")
     }
 
     pub fn detail_lines(&self) -> Vec<String> {
@@ -95,7 +86,7 @@ impl FixStatus {
                 }
             ),
             format!(
-                "Saphire cam: {} ({})",
+                "Saphire (OBS input): {} ({})",
                 self.virtual_device,
                 if self.virtual_present {
                     "present"
@@ -103,15 +94,9 @@ impl FixStatus {
                     "missing"
                 }
             ),
-            format!(
-                "Output: {} @ {} fps (apps see this)",
-                resolution_label(self.width, self.height),
-                self.fps
-            ),
-            format!(
-                "Sensor: 4K → zoom {}% · pan {},{}",
-                self.zoom, self.pan_x, self.pan_y
-            ),
+            "OBS Virtual Camera: /dev/video11 (OBS writes here)".into(),
+            "Saphire Call: /dev/video12 (pick this in Meet/Signal/Firefox)".into(),
+            "Output: raw 4K to OBS — framing in OBS — Call cam is NV12".into(),
         ]
     }
 }
@@ -180,8 +165,8 @@ fn lsusb_has(id: &str) -> bool {
 fn read_relay_conf() -> Option<RelayConf> {
     let text = std::fs::read_to_string(RELAY_CONF).ok()?;
     let mut conf = RelayConf {
-        width: 1920,
-        height: 1080,
+        width: 3840,
+        height: 2160,
         fps: 30,
         zoom: 100,
         pan_x: 0,
