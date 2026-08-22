@@ -33,8 +33,8 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            // 1080p is the reliable default for Meet/Zoom; 4K is optional.
-            last_resolution: "1080p".into(),
+            // Raw 4K for OBS input; Meet uses OBS Virtual Camera.
+            last_resolution: "4K".into(),
             last_fps: 30,
             hide_dash_icon: false,
             hide_tray_icon: false,

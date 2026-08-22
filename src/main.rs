@@ -51,22 +51,16 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         notify: bool,
     },
-    /// Set resolution, frame rate, and optional framing (zoom / pan)
+    /// Legacy: forces raw 4K@30 (framing is done in OBS; args ignored)
     Set {
-        /// Virtual camera *output* resolution: 4K, 1440p, 1080p, 720p
-        /// (sensor is always captured at 4K, then cropped/scaled to this)
-        #[arg(long = "res", default_value = "1080p")]
+        #[arg(long = "res", default_value = "4K")]
         res: String,
-        /// Frame rate: 30, 15, or 10
         #[arg(long, default_value_t = 30)]
         fps: u32,
-        /// Digital zoom percent (100–400) inside the 4K sensor frame.
         #[arg(long, default_value_t = 100)]
         zoom: i32,
-        /// Horizontal pan −100…100 (negative = left)
         #[arg(long = "pan-x", default_value_t = 0)]
         pan_x: i32,
-        /// Vertical pan −100…100 (negative = up)
         #[arg(long = "pan-y", default_value_t = 0)]
         pan_y: i32,
     },
